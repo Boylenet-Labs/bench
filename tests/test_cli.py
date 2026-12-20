@@ -37,7 +37,8 @@ def test_cli_opsec_self_test_and_repo_scan(capsys: pytest.CaptureFixture[str]) -
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["passed"] is True
-    assert payload["self_test"]["rules_passed"] == 12
+    assert payload["self_test"]["rules_passed"] == 13
+    assert payload["self_test"]["rules_total"] == 13
     assert payload["finding_count"] == 0
 
 

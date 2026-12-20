@@ -1,4 +1,4 @@
-"""Tests for 12-class OPSEC hygiene scanner."""
+"""Tests for 13-class OPSEC hygiene scanner."""
 
 from __future__ import annotations
 
@@ -15,9 +15,9 @@ from boylenet_bench.opsec import (
 )
 
 
-def test_builtin_self_test_fires_all_12_rules() -> None:
+def test_builtin_self_test_fires_all_13_rules() -> None:
     result = run_self_test()
-    assert len(RULE_NAMES) == 12
+    assert len(RULE_NAMES) == 13
     assert result.passed, f"OPSEC self-test failed: {result.to_dict()}"
     assert all(result.fired_rules[name] for name in RULE_NAMES)
     assert not result.negative_control_findings
@@ -89,6 +89,80 @@ def test_symlink_checks_catch_abs_dangling_and_escaping(tmp_path: Path) -> None:
     flagged_paths = {f.path for f in findings if f.rule == "symlink_check"}
     assert "ok_rel.txt" not in flagged_paths
     assert flagged_paths == {"bad_abs.txt", "bad_dangling.txt", "bad_escape.txt"}
+
+
+def test_enx_mac_flags_globally_unique_and_exempts_laa() -> None:
+    prefix = "en" + "x"
+    global_zero = prefix + "".join(("00", "11", "22", "33", "44", "55"))
+    global_four = prefix + "".join(("a4", "bb", "cc", "dd", "ee", "ff"))
+    global_mcast_u = prefix + "".join(("01", "11", "22", "33", "44", "55"))
+    global_mcast_l = prefix + "".join(("03", "11", "22", "33", "44", "55"))
+
+    for sample in (global_zero, global_four, global_mcast_u, global_mcast_l):
+        hits = scan_text(f"iface={sample}")
+        assert [h.rule for h in hits] == ["enx_mac"], f"expected enx_mac for {sample!r}, got {hits}"
+
+    # Must not stop after an exempt LAA interface on the same line.
+    mixed_hits = scan_text(f"lo_laa=enx02005e005301 real={global_zero}")
+    assert any(h.rule == "enx_mac" for h in mixed_hits)
+
+    # Word boundaries must be respected.
+    assert scan_text(f"notaboundary{global_zero} {global_zero}0") == []
+
+    # IEEE locally-administered unicast MACs (2nd hex digit in [26aeAE]) are exempt.
+    laa_samples = (
+        "enx02005e005301",
+        "enx061122334455",
+        "enx0a1122334455",
+        "enx0e1122334455",
+        "enx0A1122334455",
+        "enx0E1122334455",
+    )
+    for laa in laa_samples:
+        assert scan_text(f"iface={laa}") == [], f"unexpected finding for exempt LAA {laa!r}"
+
+
+def test_url_basic_auth_exempts_rfc2606_example_and_invalid() -> None:
+    scheme = "ht" + "tps://"
+    # RFC 2606 .example and .invalid fixtures must not trigger secret_token or email FPs.
+    exempt_urls = (
+        "https://user:pass@host.example/",
+        "http://svc:token123@api.sub.example:8443/v1",
+        "https://user:pass@host.invalid/",
+        "https://USER:PASS@HOST.INVALID./path",
+    )
+    for url in exempt_urls:
+        assert scan_text(url) == [], f"unexpected finding for RFC 2606 URL {url!r}"
+
+    # Non-RFC-2606 URL credentials must be caught and redacted.
+    secret_pw = "s3cr" + "et99"
+    at_pw = "p" + "@" + "host.example"
+    non_exempt_cases = (
+        (f"{scheme}{'svcacct'}:{secret_pw}@{'api.vendor'}.{'org'}/", secret_pw),
+        (f"{scheme}{'u'}:{secret_pw}@{'host.example'}.{'evil.org'}/", secret_pw),
+        (f"{scheme}{'u'}:{secret_pw}@{'evil'}.{'org'}/foo.example", secret_pw),
+        (f"{scheme}{'u'}:{at_pw}@{'evil'}.{'org'}/", at_pw),
+        (
+            f"https://user:pass@host.example/ {scheme}{'real'}:{secret_pw}@{'prod'}.{'org'}/",
+            secret_pw,
+        ),
+    )
+    for sample, redacted_needle in non_exempt_cases:
+        hits = scan_text(sample)
+        secret_hits = [h for h in hits if h.rule == "secret_token"]
+        assert secret_hits, f"expected secret_token for {sample!r}, got {hits}"
+        assert redacted_needle not in secret_hits[0].excerpt
+        assert "<REDACTED_SECRET" in secret_hits[0].excerpt
+
+    # Exempt URL span must not hide a real non-noreply email later on the same line.
+    trailing_email = scan_text(f"https://user:pass@host.example/ contact={'dev'}@{'example.org'}")
+    assert {h.rule for h in trailing_email} == {"non_noreply_email"}
+
+    # Real secret token embedded inside an .example URL must still be caught.
+    embedded_tok = "gh" + "p_" + ("K3m4" * 6)
+    embedded_hits = scan_text(f"{scheme}user:{embedded_tok}@host.example/")
+    assert any(h.rule == "secret_token" for h in embedded_hits)
+    assert all(embedded_tok not in h.excerpt for h in embedded_hits)
 
 
 def test_repo_itself_passes_opsec_scan() -> None:

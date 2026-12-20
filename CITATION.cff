@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+message: "If you use boylenet-bench in benchmark reporting or research, please cite it as below."
+type: software
+title: "boylenet-bench"
+abstract: "Zero-bloat reproducibility primitives for Boylenet Labs benchmarks: strict RFC 8259 receipts, paired statistics, OPSEC hygiene, and README drift checks."
+version: "0.1.0"
+date-released: "2026-12-20"
+license: Apache-2.0
+repository-code: "https://github.com/Boylenet-Labs/bench"
+authors:
+  - family-names: "Boyle"
+    given-names: "Matthew"
+    alias: "mcboyle"
+    affiliation: "Boylenet Labs"
+keywords:
+  - benchmarking
+  - reproducibility
+  - statistics
+  - opsec
+  - json
+  - drift
