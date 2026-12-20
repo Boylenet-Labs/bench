@@ -543,13 +543,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.set_defaults(func=_cmd_validate_receipts)
 
     p_opsec = sub.add_parser(
-        "opsec-check", help="Run 12-class OPSEC and publication-hygiene checks."
+        "opsec-check", help="Run 13-class OPSEC and publication-hygiene checks."
     )
     p_opsec.add_argument("paths", nargs="*", help="Files or directories to scan.")
     p_opsec.add_argument(
         "--self-test",
         action="store_true",
-        help="Verify all 12 OPSEC detectors fire on synthetic positive controls.",
+        help="Verify all 13 OPSEC detectors fire on synthetic positive controls.",
     )
     p_opsec.add_argument(
         "--deny-username", action="append", help="Additional internal username to flag."

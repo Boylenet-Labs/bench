@@ -1,4 +1,4 @@
-"""Twelve-class OPSEC and publication-hygiene scanner with built-in positive controls."""
+"""Thirteen-class OPSEC and publication-hygiene scanner with built-in positive controls."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ RULE_NAMES: Final[tuple[str, ...]] = (
     "internal_username",
     "local_abs_path",
     "mac_address",
+    "enx_mac",
     "gpu_uuid",
     "secret_token",
     "banned_hype",
@@ -102,6 +103,16 @@ _LOCAL_ABS_PATH_RE: Final[re.Pattern[str]] = re.compile(
 _MAC_ADDR_RE: Final[re.Pattern[str]] = re.compile(
     r"(?<![0-9A-Fa-f:-])(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:-])"
     r"|(?<![0-9A-Fa-f:-])(?:[0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:-])"
+)
+
+# Rule 116: systemd predictable USB-NIC MAC interface names (enx<12-hex>).
+_ENX_MAC_RE: Final[re.Pattern[str]] = re.compile(r"\benx([0-9a-fA-F]{12})\b")
+_LAA_SECOND_HEX_NIBBLES: Final[frozenset[str]] = frozenset("26aeAE")
+
+_URL_BASIC_AUTH_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b[A-Za-z][A-Za-z0-9+.-]*://"
+    r"(?P<creds>[^/\s:@?#\"'<>]+:[^/\s?#\"'<>]+)@"
+    r"(?P<host>\[[^\]]+\]|[^/\s:?#@\"'<>),;]+)"
 )
 
 _GPU_UUID_RE: Final[re.Pattern[str]] = re.compile(
@@ -232,7 +243,7 @@ class OpsecFinding:
 
 @dataclass(frozen=True, slots=True)
 class SelfTestResult:
-    """Outcome of built-in positive and negative controls for all 12 rules."""
+    """Outcome of built-in positive and negative controls for all 13 rules."""
 
     passed: bool
     fired_rules: dict[str, bool]
@@ -268,6 +279,22 @@ def _is_ignored_rel(rel_posix: str, ignore_globs: Sequence[str]) -> bool:
     return any(fnmatch.fnmatch(rel_posix, pat) for pat in ignore_globs)
 
 
+def _is_laa_mac_hex(mac_hex: str) -> bool:
+    """Return True for IEEE locally-administered unicast MACs (2nd hex char in [26aeAE])."""
+    return len(mac_hex) >= 2 and mac_hex[1] in _LAA_SECOND_HEX_NIBBLES
+
+
+def _is_rfc2606_exempt_host(raw_host: str) -> bool:
+    """Return True for hosts strictly under RFC 2606 .example or .invalid TLDs."""
+    host = raw_host.strip("[]").lower().rstrip(".")
+    return (
+        bool(host)
+        and not host.startswith(".")
+        and ".." not in host
+        and host.endswith((".example", ".invalid"))
+    )
+
+
 def _match_partial_lan(line: str, deny_octets: Sequence[str]) -> str | None:
     for pattern in (_PARTIAL_LAN_MASKED_RE, _PARTIAL_LAN_CUE_RE, _PARTIAL_LAN_TICK_RE):
         hit = pattern.search(line)
@@ -289,7 +316,7 @@ def scan_text(
     source_path: str = "<memory>",
     config: OpsecConfig | None = None,
 ) -> list[OpsecFinding]:
-    """Scan UTF-8 text content against all 11 content-based OPSEC rules."""
+    """Scan UTF-8 text content against all 12 content-based OPSEC rules."""
     cfg = OpsecConfig() if config is None else config
     allowed_domains = _DEFAULT_ALLOWED_EMAIL_DOMAINS | {
         d.lower() for d in cfg.allowed_email_domains
@@ -345,8 +372,23 @@ def scan_text(
                 OpsecFinding("mac_address", source_path, line_no, _truncate_excerpt(line))
             )
 
+        for enx_hit in _ENX_MAC_RE.finditer(line):
+            if not _is_laa_mac_hex(enx_hit.group(1)):
+                findings.append(
+                    OpsecFinding("enx_mac", source_path, line_no, _truncate_excerpt(line))
+                )
+                break
+
         if _GPU_UUID_RE.search(line):
             findings.append(OpsecFinding("gpu_uuid", source_path, line_no, _truncate_excerpt(line)))
+
+        exempt_url_spans: list[tuple[int, int]] = []
+        url_auth_hit: re.Match[str] | None = None
+        for auth_hit in _URL_BASIC_AUTH_RE.finditer(line):
+            if _is_rfc2606_exempt_host(auth_hit.group("host")):
+                exempt_url_spans.append((auth_hit.start(), auth_hit.end()))
+            elif url_auth_hit is None:
+                url_auth_hit = auth_hit
 
         secret_hit = _SECRET_TOKEN_RE.search(line)
         if secret_hit:
@@ -356,6 +398,15 @@ def scan_text(
                     source_path,
                     line_no,
                     _redact_match(line, secret_hit.start(), secret_hit.end()),
+                )
+            )
+        elif url_auth_hit is not None:
+            findings.append(
+                OpsecFinding(
+                    "secret_token",
+                    source_path,
+                    line_no,
+                    _redact_match(line, url_auth_hit.start("creds"), url_auth_hit.end("creds")),
                 )
             )
 
@@ -370,6 +421,11 @@ def scan_text(
             )
 
         for email_hit in _EMAIL_RE.finditer(line):
+            if any(
+                start <= email_hit.start() and email_hit.end() <= end
+                for start, end in exempt_url_spans
+            ):
+                continue
             domain = email_hit.group(1).lower()
             if domain not in allowed_domains:
                 findings.append(
@@ -422,7 +478,7 @@ def _scan_file(file_path: Path, display_path: str, config: OpsecConfig) -> list[
 def scan_paths(
     paths: Iterable[Path | str], *, config: OpsecConfig | None = None
 ) -> list[OpsecFinding]:
-    """Scan files and directories recursively against all 12 OPSEC rules."""
+    """Scan files and directories recursively against all 13 OPSEC rules."""
     cfg = OpsecConfig() if config is None else config
     findings: list[OpsecFinding] = []
 
@@ -487,6 +543,7 @@ def build_synthetic_positive_samples() -> dict[str, str]:
         "internal_username": "run=" + "s" + "sh " + "lab" + "user" + "@" + "target.example",
         "local_abs_path": "path=" + "/" + "ho" + "me/" + "sampleacct/workspace",
         "mac_address": "mac=" + ":".join(("aa", "bb", "cc", "dd", "ee", "ff")),
+        "enx_mac": "iface=" + "en" + "x" + "".join(("00", "11", "22", "33", "44", "55")),
         "gpu_uuid": "id=" + "GP" + "U-" + "12345678-1234-1234-1234-123456789abc",
         "secret_token": "tok=" + "gh" + "p_" + ("A1b2" * 6),
         "banned_hype": "This is a " + "ground" + "breaking" + " change.",
@@ -496,7 +553,7 @@ def build_synthetic_positive_samples() -> dict[str, str]:
 
 
 def run_self_test() -> SelfTestResult:
-    """Verify all 12 OPSEC detectors fire on synthetic leaks and stay quiet on clean text."""
+    """Verify all 13 OPSEC detectors fire on synthetic leaks and stay quiet on clean text."""
     samples = build_synthetic_positive_samples()
     fired: dict[str, bool] = {}
 
@@ -515,6 +572,9 @@ def run_self_test() -> SelfTestResult:
                 "Resolution: 1920x1080, memory: 24576 MiB = 24.0 GiB.",
                 "Shebang: #!/usr/bin/env python3",
                 "Local thread state: threading.local()",
+                "Locally administered USB NIC: enx02005e005301",
+                "Synthetic RFC 2606 fixture: https://user:pass@host.example/",
+                "Synthetic RFC 2606 fixture: https://user:pass@host.invalid/",
             )
         )
         safe_file.write_text(safe_content, encoding="utf-8")

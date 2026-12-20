@@ -47,6 +47,7 @@ OPSEC_SENSITIVE_RULES: Final[frozenset[str]] = frozenset(
         "internal_username",
         "local_abs_path",
         "mac_address",
+        "enx_mac",
         "gpu_uuid",
         "secret_token",
         "non_noreply_email",
