@@ -128,7 +128,12 @@ def test_hyperfine_preserves_seconds_mib_exit_codes_and_unavailable_hw() -> None
     safe_label = "synth-encode --mode=safe"
     assert receipt.metadata["cases"][safe_label]["nonzero_exit_count"] == 1
     safe_trials = [t for t in receipt.trials if t.workload == safe_label]
+    # F7: non-zero exit_code trial MUST be TrialStatus.FAILED, never OK
+    assert safe_trials[2].status is TrialStatus.FAILED
+    assert safe_trials[2].skipped_reason is SkippedReason.FAILED_BENCHMARK
     assert safe_trials[2].notes == "exit_code=1"
+    # F2: adapters MUST leave seed=None (never invent seed from repetition index)
+    assert all(t.seed is None for t in receipt.trials)
 
     strict_text = dumps_json_strict(receipt.to_dict())
     assert loads_json_strict(strict_text)["git_sha"] == UNAVAILABLE
@@ -172,6 +177,104 @@ def test_pytest_benchmark_redacts_node_and_preserves_commit_and_samples() -> Non
     assert no_meta.git_sha == UNAVAILABLE
     assert no_meta.hardware.device_model == UNAVAILABLE
     assert no_meta.metadata["cases"]["test_min"]["sample_count"] == UNAVAILABLE
+    # F2: seed must never be fabricated from round index
+    assert all(t.seed is None for t in receipt.trials)
+    # F20d: ops_per_s unit disclosed whenever emitted in summary_metrics
+    assert receipt.metadata["metrics_units"]["ops_per_s"] == "ops/s"
+
+
+def test_f2_f7_f9_f15_f16_f17_f20_adapter_regressions() -> None:
+    from boylenet_bench.adapters.common import infer_vendor_from_text
+
+    # F17: word-boundary vendor detection
+    assert infer_vendor_from_text("on-chip sram") == UNAVAILABLE
+    assert infer_vendor_from_text("Synthetic 16-Core CPU") == "cpu"
+    assert infer_vendor_from_text("gemm4 kernel") == UNAVAILABLE
+    assert infer_vendor_from_text("m40") == UNAVAILABLE
+    assert infer_vendor_from_text("Apple M4 Max") == "apple"
+    assert infer_vendor_from_text("Intel Core Ultra 7") == "intel"
+
+    # F2 + F9: llama-bench seed=None & model_filename basename sanitization
+    lb = parse_llama_bench(
+        json.dumps(
+            [
+                {
+                    "cpu_info": "Synthetic 16-Core CPU",
+                    "gpu_info": "",
+                    "backends": "CPU",
+                    "model_filename": "/opt/private_dir/models/secret-7b.gguf",
+                    "n_prompt": 16,
+                    "n_gen": 0,
+                    "samples_ts": [100.0, 101.0, 99.0, 100.5, 100.2],
+                }
+            ]
+        )
+    )
+    assert all(t.seed is None for t in lb.trials)
+    assert lb.metadata["cases"]["pp16"]["model_filename"] == "secret-7b.gguf"
+    assert "private_dir" not in json.dumps(lb.to_dict())
+    assert "model_filename.dir" in lb.metadata["opsec_omitted_fields"]
+
+    # F20c: invalid UTF-8 wrapped cleanly
+    with pytest.raises(StrictJsonError):
+        parse_llama_bench(b"\xff\xfe")
+    with pytest.raises(ReceiptValidationError):
+        parse_benchdnn(b"\xff\xfe")
+
+    # F7 + F15 + F16 + F20b: benchdnn FAILED w/ metrics, SKIPPED log line, NaN rejected, '²' iters
+    csv_failed = (
+        "driver,engine,impl,desc,status,iters,avg_ms,gflops\n"
+        "matmul,cpu,jit,64x64,FAILED,\u00b2,0.50,100.0\n"
+        "conv,cpu,jit,32x32,MISTRUSTED,10,0.80,50.0\n"
+    )
+    bd = parse_benchdnn(csv_failed)
+    assert bd.trials[0].status is TrialStatus.FAILED
+    assert bd.trials[0].skipped_reason is SkippedReason.FAILED_BENCHMARK
+    assert bd.trials[0].metrics["avg_ms"] == pytest.approx(0.50)
+    assert bd.metadata["cases"]["matmul:64x64"]["sample_count"] == UNAVAILABLE
+    assert bd.trials[1].status is TrialStatus.FAILED
+
+    with pytest.raises(ReceiptValidationError, match="non-finite"):
+        parse_benchdnn("driver,engine,desc,status,avg_ms\nmatmul,cpu,64x64,PASSED,NaN\n")
+
+    log_with_skip = (
+        "0:SKIPPED __REPRO: --reorder --engine=cpu 16x16\n"
+        "1:FAILED __REPRO: --matmul --engine=cpu 64x64\n"
+        "perf,cpu,jit,64x64,min(ms):0.25,avg(ms):0.30\n"
+        "tests:2 passed:0 skipped:1 mistrusted:0 unimplemented:0 "
+        "invalid_arguments:0 failed:1 listed:0\n"
+    )
+    bd_log = parse_benchdnn(log_with_skip)
+    assert len(bd_log.trials) == 2
+    assert bd_log.trials[0].status is TrialStatus.SKIPPED
+    assert bd_log.trials[0].skipped_reason is SkippedReason.BLOCKED_TOPOLOGY_AND_STUB
+    assert bd_log.trials[1].status is TrialStatus.FAILED
+    assert bd_log.trials[1].skipped_reason is SkippedReason.FAILED_BENCHMARK
+
+    # F9 + F15: hyperfine command sanitization & index alignment (no shifting!)
+    hf = parse_hyperfine(
+        json.dumps(
+            {
+                "results": [
+                    {
+                        "command": "/opt/secret_dir/bin/synth-tool --cfg=/var/priv/app.cfg",
+                        "times": [0.1, 0.2, 0.3],
+                        "memory_usage_byte": [None, 1048576, 2097152],
+                        "exit_codes": ["bad", 0, 1],
+                    }
+                ]
+            }
+        )
+    )
+    assert "secret_dir" not in json.dumps(hf.to_dict())
+    assert "command.abs_path" in hf.metadata["opsec_omitted_fields"]
+    assert "memory_usage_mib" not in hf.trials[0].metrics
+    assert hf.trials[1].metrics["memory_usage_mib"] == pytest.approx(1.0)
+    assert hf.trials[2].metrics["memory_usage_mib"] == pytest.approx(2.0)
+    assert hf.trials[0].status is TrialStatus.OK
+    assert hf.trials[1].status is TrialStatus.OK
+    assert hf.trials[2].status is TrialStatus.FAILED
+    assert hf.trials[2].notes == "exit_code=1"
 
 
 def test_adapt_file_dispatch_all_four() -> None:

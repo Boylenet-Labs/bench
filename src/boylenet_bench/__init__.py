@@ -56,6 +56,12 @@ from boylenet_bench.receipts import (
     validate_receipt_file,
 )
 from boylenet_bench.replay import (
+    EXIT_ERROR,
+    EXIT_INCONCLUSIVE,
+    EXIT_OK,
+    EXIT_REGRESSION,
+    EXIT_THERMAL_REJECT,
+    EXIT_USAGE,
     BisectPlan,
     BisectPlanConfig,
     BisectPlanStep,
@@ -104,6 +110,12 @@ __version__ = "0.1.0"
 
 __all__ = [
     "ADAPTER_NAMES",
+    "EXIT_ERROR",
+    "EXIT_INCONCLUSIVE",
+    "EXIT_OK",
+    "EXIT_REGRESSION",
+    "EXIT_THERMAL_REJECT",
+    "EXIT_USAGE",
     "RULE_NAMES",
     "SCHEMA_VERSION",
     "UNAVAILABLE",

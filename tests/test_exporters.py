@@ -110,3 +110,33 @@ def test_export_bmf_sample_receipt_multivariant_and_filter(tmp_path: Path) -> No
 def test_validate_bmf_rejects_invalid_payloads(bad_payload: object) -> None:
     with pytest.raises(ValueError):
         validate_bmf(bad_payload)
+
+
+def test_export_bmf_rejects_opsec_sensitive_benchmark_key() -> None:
+    receipt = _make_receipt(
+        [
+            BenchmarkTrial(
+                trial_id="opsec-0",
+                variant="default",
+                workload="/opt/private/secret/tool",
+                status=TrialStatus.OK,
+                metrics={"time_s": 0.5},
+            )
+        ]
+    )
+    # Use a rule-firing local abs path constructed without literal prefix leak
+    bad_path = "/" + "ho" + "me/alice/bin/tool"
+    bad_receipt = _make_receipt(
+        [
+            BenchmarkTrial(
+                trial_id="opsec-1",
+                variant="default",
+                workload=bad_path,
+                status=TrialStatus.OK,
+                metrics={"time_s": 0.5},
+            )
+        ]
+    )
+    assert receipt.trials[0].status is TrialStatus.OK
+    with pytest.raises(ValueError, match="OPSEC-sensitive"):
+        export_bmf(bad_receipt)

@@ -151,6 +151,19 @@ def _parse_csv(
                 continue
             num = _parse_finite(cell)
             if num is None:
+                if cell.lower() in {
+                    "nan",
+                    "inf",
+                    "+inf",
+                    "-inf",
+                    "infinity",
+                    "+infinity",
+                    "-infinity",
+                }:
+                    raise ReceiptValidationError(
+                        f"benchdnn CSV row {row_idx} ({workload}) column {orig_name!r} "
+                        f"has non-finite value {cell!r}"
+                    )
                 continue
             metric_name, unit = _METRIC_COLUMN_MAP[col_lower]
             metrics[metric_name] = num
@@ -163,9 +176,9 @@ def _parse_csv(
                 duration_s = num / 1000.0
 
         iters_raw = (row.get(col_lookup.get("iters", ""), "") or "").strip()
-        iters_val = int(iters_raw) if iters_raw.isdigit() else None
+        iters_val = int(iters_raw) if (iters_raw.isascii() and iters_raw.isdigit()) else None
 
-        if raw_status in _SKIPPED_STATUSES or (raw_status in _FAILED_STATUSES and not metrics):
+        if raw_status in _SKIPPED_STATUSES:
             trials.append(
                 BenchmarkTrial(
                     trial_id=f"benchdnn-{row_idx}",
@@ -173,8 +186,22 @@ def _parse_csv(
                     workload=workload,
                     status=TrialStatus.SKIPPED,
                     skipped_reason=SkippedReason.BLOCKED_TOPOLOGY_AND_STUB,
-                    metrics={},
+                    metrics=metrics,
                     notes=f"benchdnn reported status={raw_status}",
+                )
+            )
+        elif raw_status in _FAILED_STATUSES:
+            trials.append(
+                BenchmarkTrial(
+                    trial_id=f"benchdnn-{row_idx}",
+                    variant=variant,
+                    workload=workload,
+                    status=TrialStatus.FAILED,
+                    skipped_reason=SkippedReason.FAILED_BENCHMARK,
+                    duration_s=duration_s,
+                    metrics=metrics,
+                    notes=f"benchdnn reported status={raw_status}"
+                    + (f"; impl={impl}" if impl else ""),
                 )
             )
         else:
@@ -223,6 +250,53 @@ def _parse_log(
     seen_workloads: dict[str, int] = {}
     last_driver: str | None = None
     last_repro_status: str | None = None
+    last_repro_desc: str | None = None
+    last_repro_engine: str | None = None
+
+    def _flush_pending_repro() -> None:
+        nonlocal last_repro_status, last_repro_desc, last_repro_engine
+        if last_repro_status in _SKIPPED_STATUSES or last_repro_status in _FAILED_STATUSES:
+            base_wl = (
+                ":".join(part for part in (last_driver or "", last_repro_desc or "") if part)
+                or f"case_{len(trials)}"
+            )
+            occ_local = seen_workloads.get(base_wl, 0)
+            seen_workloads[base_wl] = occ_local + 1
+            wl = base_wl if occ_local == 0 else f"{base_wl}#{occ_local}"
+            if last_repro_status in _SKIPPED_STATUSES:
+                trials.append(
+                    BenchmarkTrial(
+                        trial_id=f"benchdnn-log-{len(trials)}",
+                        variant=variant,
+                        workload=wl,
+                        status=TrialStatus.SKIPPED,
+                        skipped_reason=SkippedReason.BLOCKED_TOPOLOGY_AND_STUB,
+                        metrics={},
+                        notes=f"benchdnn reported status={last_repro_status}",
+                    )
+                )
+            else:
+                trials.append(
+                    BenchmarkTrial(
+                        trial_id=f"benchdnn-log-{len(trials)}",
+                        variant=variant,
+                        workload=wl,
+                        status=TrialStatus.FAILED,
+                        skipped_reason=SkippedReason.FAILED_BENCHMARK,
+                        metrics={},
+                        notes=f"benchdnn reported status={last_repro_status}",
+                    )
+                )
+            cases_meta[wl] = {
+                "driver": last_driver or UNAVAILABLE,
+                "engine": last_repro_engine or UNAVAILABLE,
+                "impl": UNAVAILABLE,
+                "sample_count": UNAVAILABLE,
+                "source_status": last_repro_status,
+            }
+        last_repro_status = None
+        last_repro_desc = None
+        last_repro_engine = None
 
     for line in lines:
         stripped = line.strip()
@@ -230,19 +304,29 @@ def _parse_log(
             continue
 
         if "__REPRO:" in stripped:
+            _flush_pending_repro()
             prefix = stripped.split("__REPRO:", 1)[0]
             if ":" in prefix:
                 last_repro_status = prefix.split(":", 1)[1].strip().upper()
-            repro = stripped.split("__REPRO:", 1)[1]
+            repro = stripped.split("__REPRO:", 1)[1].strip()
             eng_match = _ENGINE_TOKEN_RE.search(repro)
-            if eng_match and detected_engine is None:
-                detected_engine = eng_match.group(1)
-                inferred = infer_vendor_from_text(detected_engine)
-                if inferred != UNAVAILABLE:
-                    detected_vendor = inferred
+            if eng_match:
+                last_repro_engine = eng_match.group(1)
+                if detected_engine is None:
+                    detected_engine = eng_match.group(1)
+                    inferred = infer_vendor_from_text(detected_engine)
+                    if inferred != UNAVAILABLE:
+                        detected_vendor = inferred
             drv_match = re.search(r"--([a-z0-9_]+)\b", repro)
             if drv_match and drv_match.group(1) != "engine":
                 last_driver = drv_match.group(1)
+            repro_tokens = repro.split()
+            if repro_tokens and not repro_tokens[-1].startswith("-"):
+                last_repro_desc = repro_tokens[-1]
+            continue
+
+        if stripped.startswith("tests:"):
+            _flush_pending_repro()
             continue
 
         if not stripped.startswith("perf,"):
@@ -268,11 +352,15 @@ def _parse_log(
             kv_match = _KV_TOKEN_RE.fullmatch(tok)
             if kv_match and kv_match.group(1).lower() in _METRIC_COLUMN_MAP:
                 key_lower = kv_match.group(1).lower()
-                num = _parse_finite(kv_match.group(2))
-                if num is not None:
-                    metric_name, unit = _METRIC_COLUMN_MAP[key_lower]
-                    metrics[metric_name] = num
-                    units[metric_name] = unit
+                raw_num = kv_match.group(2)
+                num = _parse_finite(raw_num)
+                if num is None:
+                    raise ReceiptValidationError(
+                        f"benchdnn log field {key_lower!r} has non-finite value {raw_num!r}"
+                    )
+                metric_name, unit = _METRIC_COLUMN_MAP[key_lower]
+                metrics[metric_name] = num
+                units[metric_name] = unit
             else:
                 non_kv_parts.append(tok)
 
@@ -297,14 +385,27 @@ def _parse_log(
 
         idx = len(trials)
         note_parts = [f"impl={impl}"] if impl else []
-        if last_repro_status and last_repro_status not in {"PASSED", "OK"}:
+        if last_repro_status in _SKIPPED_STATUSES:
+            trial_status = TrialStatus.SKIPPED
+            skipped_reason: SkippedReason | None = SkippedReason.BLOCKED_TOPOLOGY_AND_STUB
             note_parts.append(f"benchdnn_status={last_repro_status}")
+        elif last_repro_status in _FAILED_STATUSES:
+            trial_status = TrialStatus.FAILED
+            skipped_reason = SkippedReason.FAILED_BENCHMARK
+            note_parts.append(f"benchdnn_status={last_repro_status}")
+        else:
+            trial_status = TrialStatus.OK
+            skipped_reason = None
+            if last_repro_status and last_repro_status not in {"PASSED", "OK"}:
+                note_parts.append(f"benchdnn_status={last_repro_status}")
+
         trials.append(
             BenchmarkTrial(
                 trial_id=f"benchdnn-log-{idx}",
                 variant=variant,
                 workload=workload,
-                status=TrialStatus.OK,
+                status=trial_status,
+                skipped_reason=skipped_reason,
                 duration_s=duration_s,
                 metrics=metrics,
                 notes="; ".join(note_parts) if note_parts else None,
@@ -318,6 +419,10 @@ def _parse_log(
             "source_status": last_repro_status or UNAVAILABLE,
         }
         last_repro_status = None
+        last_repro_desc = None
+        last_repro_engine = None
+
+    _flush_pending_repro()
 
     if not trials:
         raise ReceiptValidationError(
@@ -336,7 +441,13 @@ def parse_benchdnn(
     created_utc: str | None = None,
 ) -> ReceiptEnvelope:
     """Parse oneDNN benchdnn CSV or keyed perf log output into a validated ReceiptEnvelope."""
-    text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+    if isinstance(raw, bytes):
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ReceiptValidationError(f"benchdnn input is not valid UTF-8: {exc}") from exc
+    else:
+        text = raw
     lines = text.splitlines()
     if not any(line.strip() for line in lines):
         raise ReceiptValidationError("benchdnn input is empty")

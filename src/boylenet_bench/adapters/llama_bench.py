@@ -13,6 +13,7 @@ from boylenet_bench.adapters.common import (
     infer_vendor_from_text,
     normalize_iso_utc,
     resolve_git_sha,
+    sanitize_filename,
 )
 from boylenet_bench.receipts import (
     BenchmarkTrial,
@@ -51,7 +52,13 @@ def _as_float_list(value: Any, name: str) -> list[float]:
 
 
 def _load_records(raw: str | bytes) -> tuple[list[Mapping[str, Any]], str]:
-    text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+    if isinstance(raw, bytes):
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise StrictJsonError(f"llama-bench input is not valid UTF-8: {exc}") from exc
+    else:
+        text = raw
     stripped = text.strip()
     if not stripped:
         raise ReceiptValidationError("llama-bench input is empty")
@@ -137,6 +144,7 @@ def parse_llama_bench(
     cases_meta: dict[str, dict[str, Any]] = {}
     sample_counts: dict[str, int] = {}
     workload_seen: dict[str, int] = {}
+    omitted_opsec: list[str] = []
 
     for idx, rec in enumerate(records):
         base_workload = _workload_name(rec, idx)
@@ -173,7 +181,7 @@ def parse_llama_bench(
                         variant=variant,
                         workload=workload,
                         status=TrialStatus.OK,
-                        seed=s_idx,
+                        seed=None,
                         duration_s=dur_s,
                         metrics=metrics,
                         timestamp_utc=case_ts,
@@ -220,14 +228,17 @@ def parse_llama_bench(
         if isinstance(raw_model_size, int) and not isinstance(raw_model_size, bool):
             model_size_mib = bytes_to_mib(float(raw_model_size))
 
+        raw_filename = str(rec["model_filename"]) if rec.get("model_filename") else None
+        safe_filename, dir_stripped = sanitize_filename(raw_filename)
+        if dir_stripped:
+            omitted_opsec.append("model_filename.dir")
+
         case_info: dict[str, Any] = {
             "sample_count": sample_counts[workload]
             if sample_counts[workload] >= 0
             else UNAVAILABLE,
             "backends": backends or UNAVAILABLE,
-            "model_filename": str(rec["model_filename"])
-            if rec.get("model_filename")
-            else UNAVAILABLE,
+            "model_filename": safe_filename if safe_filename is not None else UNAVAILABLE,
             "model_type": str(rec["model_type"]) if rec.get("model_type") else UNAVAILABLE,
             "model_size_mib": model_size_mib if model_size_mib is not None else UNAVAILABLE,
             "n_batch": rec.get("n_batch") if rec.get("n_batch") is not None else UNAVAILABLE,
@@ -256,6 +267,7 @@ def parse_llama_bench(
         },
         "cases": cases_meta,
         "unavailable_fields": sorted(set(unavailable_fields)),
+        "opsec_omitted_fields": sorted(set(omitted_opsec)),
         "datetime_tz_assumed_utc": assumed_utc,
         "created_utc_source": "explicit"
         if created_utc

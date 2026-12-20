@@ -7,7 +7,7 @@ import shlex
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from boylenet_bench import __version__
 from boylenet_bench.adapters import ADAPTER_NAMES, adapt_file
@@ -23,6 +23,11 @@ from boylenet_bench.receipts import (
     validate_receipt_file,
 )
 from boylenet_bench.replay import (
+    EXIT_ERROR,
+    EXIT_OK,
+    EXIT_REGRESSION,
+    EXIT_THERMAL_REJECT,
+    EXIT_USAGE,
     BisectPlanConfig,
     ThermalGateConfig,
     compare_receipts,
@@ -33,6 +38,14 @@ from boylenet_bench.replay import (
     save_replay_outputs,
 )
 from boylenet_bench.stats import PracticalThreshold, compare_batch, compare_paired
+
+
+class _SafeArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser exiting EX_USAGE (64) so usage errors never collide with exit 2."""
+
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        self.exit(EXIT_USAGE, f"{self.prog}: error: {message}\n")
 
 
 def _expand_receipt_paths(raw_paths: Sequence[str]) -> list[Path]:
@@ -351,6 +364,8 @@ def _cmd_replay_compare(args: argparse.Namespace) -> int:
             n_resamples=args.n_resamples,
             seed=args.seed,
             pairing=args.pairing,
+            variant=args.variant,
+            group_by_variant=args.group_by_variant,
             default_higher_is_better=default_hib,
             metric_directions=metric_dirs,
             min_abs_effect=args.min_abs_effect,
@@ -359,7 +374,7 @@ def _cmd_replay_compare(args: argparse.Namespace) -> int:
         save_replay_outputs(report, json_out=args.json_out, md_out=args.md_out)
     except (StrictJsonError, ReceiptValidationError, ValueError, TypeError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
+        return EXIT_ERROR
 
     if args.json:
         print(dumps_json_strict(report.to_dict()))
@@ -454,7 +469,7 @@ def _cmd_replay_check_thermal(args: argparse.Namespace) -> int:
             f"(status={verdict.recommended_status.value}, skipped_reason={skip_txt}): "
             f"{reason_txt}"
         )
-    return 0 if verdict.passed else 2
+    return EXIT_OK if verdict.passed else EXIT_THERMAL_REJECT
 
 
 def _cmd_replay_adapt(args: argparse.Namespace) -> int:
@@ -506,7 +521,7 @@ def _cmd_replay_export_bmf(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _SafeArgumentParser(
         prog="boylenet-bench",
         description="Standardized Boylenet Labs reproducibility tooling.",
     )
@@ -627,7 +642,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_rcmp = replay_sub.add_parser(
         "compare",
-        help="Compare baseline vs candidate receipt series (exit 2 only on REGRESSION_CONFIRMED).",
+        help=(
+            f"Compare baseline vs candidate receipt series "
+            f"(exit {EXIT_REGRESSION} only on REGRESSION_CONFIRMED; "
+            f"usage errors exit {EXIT_USAGE})."
+        ),
     )
     p_rcmp.add_argument(
         "--baseline", required=True, help="Baseline receipt JSON (object or array)."
@@ -658,7 +677,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--pairing",
         choices=("auto", "paired", "unpaired"),
         default="auto",
-        help="Sample pairing strategy (default: auto).",
+        help="Sample pairing strategy (default: auto; pairs only on matching explicit seeds).",
+    )
+    p_rcmp.add_argument(
+        "--variant",
+        help="Filter OK trials to a single variant before comparing.",
+    )
+    p_rcmp.add_argument(
+        "--group-by-variant",
+        action="store_true",
+        help="Compare matching (workload, variant, metric) triples instead of requiring 1 variant.",
     )
     rcmp_dir = p_rcmp.add_mutually_exclusive_group()
     rcmp_dir.add_argument(
@@ -746,7 +774,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_therm = replay_sub.add_parser(
         "check-thermal",
-        help="Validate pre/post thermal telemetry JSON against ThermalGateConfig.",
+        help=(
+            "Validate pre/post thermal telemetry JSON against ThermalGateConfig "
+            f"(exit {EXIT_THERMAL_REJECT} on reject/skip)."
+        ),
     )
     p_therm.add_argument("telemetry_json", help="Telemetry JSON with pre_sample/post_samples.")
     p_therm.add_argument("--max-start-temp-c", type=float, default=55.0)

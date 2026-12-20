@@ -296,12 +296,29 @@ class WilcoxonResult:
         }
 
 
+def _wilcoxon_exact_tied_two_sided(doubled_ranks: Sequence[int], w2_plus_obs: int) -> float:
+    """Exact two-sided conditional Wilcoxon signed-rank p-value with doubled integer ranks."""
+    total_r2 = sum(doubled_ranks)
+    obs_dev = abs(2 * w2_plus_obs - total_r2)
+    ways: dict[int, int] = {0: 1}
+    for r2 in doubled_ranks:
+        updates = list(ways.items())
+        for prev_sum, count in updates:
+            ns = prev_sum + r2
+            ways[ns] = ways.get(ns, 0) + count
+    tail = sum(count for s, count in ways.items() if abs(2 * s - total_r2) >= obs_dev)
+    total = 1 << len(doubled_ranks)
+    return min(1.0, tail / total)
+
+
 def wilcoxon_signed_rank(
     baseline: Sequence[float],
     candidate: Sequence[float],
     *,
     zero_method: ZeroMethod = "wilcox",
     exact_threshold: int = 20,
+    exact_ties: bool = False,
+    exact_ties_max_n: int = 7,
     continuity_correction: bool = False,
 ) -> WilcoxonResult:
     """Compute a two-sided paired Wilcoxon signed-rank test (exact or asymptotic)."""
@@ -310,6 +327,8 @@ def wilcoxon_signed_rank(
         raise ValueError(f"Unsupported zero_method: {zero_method!r}")
     if isinstance(exact_threshold, bool) or exact_threshold < 0:
         raise ValueError("exact_threshold must be a non-negative integer")
+    if isinstance(exact_ties_max_n, bool) or exact_ties_max_n < 0:
+        raise ValueError("exact_ties_max_n must be a non-negative integer")
 
     diffs = [c - b for b, c in zip(base, cand, strict=True)]
     n_total = len(diffs)
@@ -351,6 +370,26 @@ def wilcoxon_signed_rank(
                 n_zeros=n_zeros,
                 method="exact",
                 has_ties=False,
+                zero_method=zero_method,
+            )
+
+        tied_limit = exact_threshold if exact_ties else exact_ties_max_n
+        if has_ties and n_eff <= tied_limit:
+            doubled_ranks = [round(r * 2.0) for r in ranks]
+            w2_plus_obs = sum(
+                dr for d, dr in zip(nonzero_diffs, doubled_ranks, strict=True) if d > 0.0
+            )
+            p_value = _wilcoxon_exact_tied_two_sided(doubled_ranks, w2_plus_obs)
+            return WilcoxonResult(
+                statistic=t_stat,
+                w_plus=w_plus,
+                w_minus=w_minus,
+                p_value=p_value,
+                n_total=n_total,
+                n_effective=n_eff,
+                n_zeros=n_zeros,
+                method="exact_ties",
+                has_ties=True,
                 zero_method=zero_method,
             )
 
@@ -516,6 +555,7 @@ def classify_operating_region(
     p_value: float,
     threshold: PracticalThreshold,
     p_holm: float | None = None,
+    enforce_practical_on_regression: bool = False,
 ) -> OperatingRegion:
     """Classify a paired comparison into one of four canonical operating regions."""
     direction = 1.0 if threshold.higher_is_better else -1.0
@@ -544,6 +584,19 @@ def classify_operating_region(
         )
 
     if improvement < 0.0 and (not threshold.ci_excludes_zero or imp_ci_high < 0.0):
+        if enforce_practical_on_regression:
+            harm = -improvement
+            abs_ok = harm >= threshold.min_abs_effect
+            if threshold.min_rel_effect > 0.0:
+                rel_ok = (
+                    False
+                    if baseline_median == 0.0
+                    else (harm / abs(baseline_median)) >= threshold.min_rel_effect
+                )
+            else:
+                rel_ok = True
+            if not (abs_ok and rel_ok):
+                return OperatingRegion.INCONCLUSIVE
         return OperatingRegion.REGRESSION_CONFIRMED
 
     return OperatingRegion.INCONCLUSIVE
@@ -560,7 +613,9 @@ def compare_paired(
     seed: int = 0,
     zero_method: ZeroMethod = "wilcox",
     exact_threshold: int = 20,
+    exact_ties: bool = False,
     continuity_correction: bool = False,
+    enforce_practical_on_regression: bool = False,
 ) -> PairedComparison:
     """Run full paired statistical comparison for a single workload/metric."""
     thresh = PracticalThreshold() if threshold is None else threshold
@@ -579,6 +634,7 @@ def compare_paired(
         candidate,
         zero_method=zero_method,
         exact_threshold=exact_threshold,
+        exact_ties=exact_ties,
         continuity_correction=continuity_correction,
     )
     direction = 1.0 if thresh.higher_is_better else -1.0
@@ -594,6 +650,7 @@ def compare_paired(
         p_value=wilcox.p_value,
         threshold=thresh,
         p_holm=None,
+        enforce_practical_on_regression=enforce_practical_on_regression,
     )
     return PairedComparison(
         name=name,

@@ -39,6 +39,7 @@ class SkippedReason(StrEnum):
     SKIPPED_THERMAL = "SKIPPED_THERMAL"
     REJECTED_THERMAL_THROTTLE = "REJECTED_THERMAL_THROTTLE"
     BLOCKED_TOPOLOGY_AND_STUB = "BLOCKED_TOPOLOGY_AND_STUB"
+    FAILED_BENCHMARK = "FAILED_BENCHMARK"
 
 
 class TrialStatus(StrEnum):
@@ -48,6 +49,7 @@ class TrialStatus(StrEnum):
     SKIPPED = "skipped"
     REJECTED = "rejected"
     BLOCKED = "blocked"
+    FAILED = "failed"
 
 
 class PowerMeterSource(StrEnum):
@@ -64,6 +66,7 @@ _REASON_ALLOWED_STATUS: Final[dict[SkippedReason, frozenset[TrialStatus]]] = {
     SkippedReason.SKIPPED_THERMAL: frozenset({TrialStatus.SKIPPED}),
     SkippedReason.REJECTED_THERMAL_THROTTLE: frozenset({TrialStatus.REJECTED}),
     SkippedReason.BLOCKED_TOPOLOGY_AND_STUB: frozenset({TrialStatus.BLOCKED, TrialStatus.SKIPPED}),
+    SkippedReason.FAILED_BENCHMARK: frozenset({TrialStatus.FAILED}),
 }
 
 

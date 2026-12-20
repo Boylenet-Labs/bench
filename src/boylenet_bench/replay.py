@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import math
+import os
 import random
+import re
 import subprocess
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Final, Literal
 
 from boylenet_bench.receipts import (
     NvmlThermalSummary,
@@ -30,47 +32,56 @@ from boylenet_bench.stats import (
     holm_bonferroni,
 )
 
+EXIT_OK: Final[int] = 0
+EXIT_ERROR: Final[int] = 1
+EXIT_REGRESSION: Final[int] = 2
+EXIT_THERMAL_REJECT: Final[int] = 3
+EXIT_INCONCLUSIVE: Final[int] = 4
+EXIT_USAGE: Final[int] = 64
+
 PairingMode = Literal["auto", "paired", "unpaired"]
 TestMethod = Literal["wilcoxon_signed_rank", "mann_whitney_u"]
 BootstrapStatistic = Literal["median_diff", "median_ratio", "mean_diff"]
 SubprocessRunner = Callable[[Sequence[str], Path | None], subprocess.CompletedProcess[str]]
 
-_RATE_HIGHER_SUBSTRINGS: tuple[str, ...] = (
-    "tok_s",
-    "tok/s",
-    "per_s",
-    "gb_s",
-    "gb/s",
-    "mb_s",
-    "mb/s",
-    "gbps",
-    "mbps",
-    "flops",
-    "gops",
-    "throughput",
-    "speedup",
-    "bandwidth",
-    "ops_s",
-    "tps",
-    "qps",
-    "rps",
-    "fps",
-    "score",
-    "accuracy",
+_GIT_ENV_SCRUB_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_PREFIX",
+    }
 )
-_LOWER_TOKENS = frozenset(
+_SAFE_COMMIT_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_TOKEN_SPLIT_RE: Final[re.Pattern[str]] = re.compile(r"[.\-/\s_]+")
+
+# Lower-is-better noun/unit tokens checked BEFORE bare 's' or rate patterns so
+# metrics like ms_per_step, joules_per_sec, errors_per_s, https_failures always
+# classify as lower-is-better.
+_LOWER_STRONG_TOKENS: Final[frozenset[str]] = frozenset(
     {
         "ms",
         "us",
         "ns",
-        "s",
         "sec",
         "secs",
+        "second",
         "seconds",
         "duration",
         "latency",
         "lat",
         "time",
+        "ttft",
+        "tpot",
+        "p50",
+        "p90",
+        "p95",
+        "p99",
+        "p999",
+        "cycles",
         "energy",
         "j",
         "joule",
@@ -87,6 +98,20 @@ _LOWER_TOKENS = frozenset(
         "mad",
         "err",
         "error",
+        "errors",
+        "fail",
+        "failure",
+        "failures",
+        "miss",
+        "misses",
+        "drop",
+        "drops",
+        "fault",
+        "faults",
+        "stall",
+        "stalls",
+        "retry",
+        "retries",
         "loss",
         "ppl",
         "perplexity",
@@ -94,7 +119,56 @@ _LOWER_TOKENS = frozenset(
         "vram",
         "mib",
         "gib",
+        "byte",
         "bytes",
+    }
+)
+_HIGHER_SINGLE_TOKENS: Final[frozenset[str]] = frozenset(
+    {
+        "throughput",
+        "speedup",
+        "bandwidth",
+        "gflops",
+        "tflops",
+        "gops",
+        "flops",
+        "gbps",
+        "mbps",
+        "tps",
+        "qps",
+        "rps",
+        "fps",
+        "score",
+        "accuracy",
+        "acc",
+    }
+)
+_HIGHER_RATE_PAIRS: Final[frozenset[tuple[str, str]]] = frozenset(
+    {
+        ("tok", "s"),
+        ("tokens", "s"),
+        ("ops", "s"),
+        ("req", "s"),
+        ("reqs", "s"),
+        ("sample", "s"),
+        ("samples", "s"),
+        ("gb", "s"),
+        ("mb", "s"),
+        ("gib", "s"),
+        ("mib", "s"),
+    }
+)
+_HIGHER_RATE_TRIPLES: Final[frozenset[tuple[str, str, str]]] = frozenset(
+    {
+        ("tok", "per", "s"),
+        ("tokens", "per", "s"),
+        ("ops", "per", "s"),
+        ("req", "per", "s"),
+        ("reqs", "per", "s"),
+        ("sample", "per", "s"),
+        ("samples", "per", "s"),
+        ("gb", "per", "s"),
+        ("mb", "per", "s"),
     }
 )
 
@@ -148,14 +222,30 @@ def _rank_values_with_ties(values: Sequence[float]) -> tuple[list[float], list[i
     return ranks, tie_counts
 
 
-def infer_higher_is_better(metric_name: str) -> bool:
-    """Infer metric optimization direction from its name (defaults to True)."""
-    lower = metric_name.lower()
-    if any(tok in lower for tok in _RATE_HIGHER_SUBSTRINGS):
+def infer_higher_is_better(metric_name: str) -> bool | None:
+    """Infer metric optimization direction via strict token matching.
+
+    Returns ``True`` (higher is better), ``False`` (lower is better), or ``None``
+    when the metric name is ambiguous/unknown so callers can fail closed.
+    """
+    tokens = [tok for tok in _TOKEN_SPLIT_RE.split(metric_name.strip().lower()) if tok]
+    if not tokens:
+        return None
+    token_set = set(tokens)
+    if token_set & _LOWER_STRONG_TOKENS:
+        return False
+    if token_set & _HIGHER_SINGLE_TOKENS:
         return True
-    norm = lower.replace(".", "_").replace("-", "_").replace("/", "_")
-    tokens = [tok for tok in norm.split("_") if tok]
-    return not any(tok in _LOWER_TOKENS for tok in tokens)
+    if any((tokens[i], tokens[i + 1]) in _HIGHER_RATE_PAIRS for i in range(len(tokens) - 1)):
+        return True
+    if any(
+        (tokens[i], tokens[i + 1], tokens[i + 2]) in _HIGHER_RATE_TRIPLES
+        for i in range(len(tokens) - 2)
+    ):
+        return True
+    if "s" in token_set:
+        return False
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -216,10 +306,10 @@ class ThermalSample:
             raise ValueError("thermal sample timestamp_utc must be a string or null")
         sw = data.get("sw_thermal_slowdown")
         hw = data.get("hw_thermal_slowdown")
-        if isinstance(sw, int) and not isinstance(sw, bool):
-            sw = bool(sw)
-        if isinstance(hw, int) and not isinstance(hw, bool):
-            hw = bool(hw)
+        if sw is not None and not isinstance(sw, bool):
+            raise ValueError("thermal sample sw_thermal_slowdown must be a bool or null")
+        if hw is not None and not isinstance(hw, bool):
+            raise ValueError("thermal sample hw_thermal_slowdown must be a bool or null")
         return cls(
             temp_c=_require_finite(data["temp_c"], "thermal_sample.temp_c"),
             pstate=pstate_raw.strip() if isinstance(pstate_raw, str) else None,
@@ -326,8 +416,11 @@ def evaluate_thermal_gate(
                 throttle_reasons.append(f"{label}: sw_thermal_slowdown active")
             elif sample.sw_thermal_slowdown is None and not config.allow_missing_slowdown:
                 pre_reasons.append(f"{label}: sw_thermal_slowdown missing (fail-closed)")
-        if config.require_zero_hw_thermal_slowdown and sample.hw_thermal_slowdown is True:
-            throttle_reasons.append(f"{label}: hw_thermal_slowdown active")
+        if config.require_zero_hw_thermal_slowdown:
+            if sample.hw_thermal_slowdown is True:
+                throttle_reasons.append(f"{label}: hw_thermal_slowdown active")
+            elif sample.hw_thermal_slowdown is None and not config.allow_missing_slowdown:
+                pre_reasons.append(f"{label}: hw_thermal_slowdown missing (fail-closed)")
         if sample.throttle_reasons:
             throttle_reasons.append(
                 f"{label}: throttle_reasons={', '.join(sample.throttle_reasons)}"
@@ -429,13 +522,13 @@ def evaluate_thermal_telemetry_file(
 
 
 # ---------------------------------------------------------------------------
-# Unpaired statistics helpers (Mann-Whitney U + unpaired bootstrap CI)
+# Unpaired statistics helpers (exact tie-aware Mann-Whitney U + bootstrap CI)
 # ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True, slots=True)
 class MannWhitneyResult:
-    """Result of a two-sided Mann-Whitney U test (exact or asymptotic)."""
+    """Result of a two-sided Mann-Whitney U test (exact permutation DP or asymptotic)."""
 
     u_stat: float
     u_baseline: float
@@ -459,46 +552,48 @@ class MannWhitneyResult:
         }
 
 
-def _mann_whitney_exact_two_sided(u_obs: int, n1: int, n2: int) -> float:
-    """Exact two-sided Mann-Whitney U p-value via subset-sum DP (no ties)."""
-    total_pairs = n1 * n2
-    n_total = n1 + n2
-    target = min(u_obs, total_pairs - u_obs)
-    # dp[k][s] = count of subsets of size k from {1..n_total} with sum s
-    max_rank_sum = n1 * (n1 + 1) // 2 + total_pairs
+def _mann_whitney_exact_perm_two_sided(
+    doubled_ranks: Sequence[int],
+    n1: int,
+    obs_r2_sum: int,
+) -> float:
+    """Exact two-sided permutation p-value over doubled integer midranks (handles ties)."""
+    n_total = len(doubled_ranks)
+    mu2 = n1 * (n_total + 1)
+    obs_dev = abs(obs_r2_sum - mu2)
+    if obs_dev == 0:
+        return 1.0
+
     dp: list[dict[int, int]] = [{} for _ in range(n1 + 1)]
     dp[0][0] = 1
-    for rank in range(1, n_total + 1):
-        max_k = min(n1, rank)
+    for idx, r2 in enumerate(doubled_ranks, start=1):
+        max_k = min(n1, idx)
         for k in range(max_k, 0, -1):
             prev = dp[k - 1]
             curr = dp[k]
             for s, count in prev.items():
-                ns = s + rank
-                if ns <= max_rank_sum:
-                    curr[ns] = curr.get(ns, 0) + count
+                ns = s + r2
+                curr[ns] = curr.get(ns, 0) + count
 
-    offset = n1 * (n1 + 1) // 2
-    tail = 0
+    tail = sum(count for r2_sum, count in dp[n1].items() if abs(r2_sum - mu2) >= obs_dev)
     total_combos = math.comb(n_total, n1)
-    for rank_sum, count in dp[n1].items():
-        u_val = rank_sum - offset
-        if u_val <= target:
-            tail += count
-    if target * 2 == total_pairs:
-        return 1.0
-    return min(1.0, (2.0 * tail) / total_combos)
+    return min(1.0, tail / total_combos)
 
 
 def mann_whitney_u(
     baseline: Sequence[float],
     candidate: Sequence[float],
     *,
-    exact_max_n_total: int = 40,
+    exact_max_n_total: int = 30,
     exact_max_pairs: int = 400,
     continuity_correction: bool = False,
 ) -> MannWhitneyResult:
-    """Compute a two-sided unpaired Mann-Whitney U test (exact DP or asymptotic)."""
+    """Compute a two-sided unpaired Mann-Whitney U test.
+
+    Uses exact conditional permutation DP over doubled integer midranks whenever
+    ``n1 + n2 <= exact_max_n_total`` and ``n1 * n2 <= exact_max_pairs`` (including
+    when ties are present), avoiding anti-conservative small-sample normal p-values.
+    """
     base = _validate_series(baseline, "baseline")
     cand = _validate_series(candidate, "candidate")
     n1 = len(base)
@@ -513,8 +608,10 @@ def mann_whitney_u(
     u_cand = float(n1 * n2) - u_base
     u_min = min(u_base, u_cand)
 
-    if not has_ties and n_total <= exact_max_n_total and (n1 * n2) <= exact_max_pairs:
-        p_value = _mann_whitney_exact_two_sided(round(u_min), n1, n2)
+    if n_total <= exact_max_n_total and (n1 * n2) <= exact_max_pairs:
+        doubled_ranks = [round(r * 2.0) for r in ranks]
+        obs_r2_sum = sum(doubled_ranks[:n1])
+        p_value = _mann_whitney_exact_perm_two_sided(doubled_ranks, n1, obs_r2_sum)
         return MannWhitneyResult(
             u_stat=u_min,
             u_baseline=u_base,
@@ -522,8 +619,8 @@ def mann_whitney_u(
             p_value=p_value,
             n_baseline=n1,
             n_candidate=n2,
-            method="exact",
-            has_ties=False,
+            method="exact_ties" if has_ties else "exact",
+            has_ties=has_ties,
         )
 
     mean = n1 * n2 / 2.0
@@ -602,6 +699,10 @@ def unpaired_bootstrap_ci(
     Sign convention matches ``paired_bootstrap_ci``:
       - ``median_diff`` / ``mean_diff``: ``candidate - baseline``
       - ``median_ratio``: ``candidate / baseline`` (requires positive baseline median)
+
+    Complexity note: ``median_diff`` and ``median_ratio`` sort resamples in
+    ``O(n_resamples * (n1 log n1 + n2 log n2))`` pure Python. Lower ``n_resamples``
+    explicitly if feeding very large ``n`` (e.g., > 5,000 rounds).
     """
     base = _validate_series(baseline, "baseline")
     cand = _validate_series(candidate, "candidate")
@@ -670,7 +771,7 @@ def unpaired_bootstrap_ci(
 
 @dataclass(frozen=True, slots=True)
 class ReplayMetricResult:
-    """Comparison result for one (workload, metric) pair across baseline and candidate."""
+    """Comparison result for one (workload, metric) entry across baseline and candidate."""
 
     workload: str
     metric: str
@@ -690,10 +791,13 @@ class ReplayMetricResult:
     p_holm: float
     region: OperatingRegion
     threshold: PracticalThreshold
+    variant: str | None = None
+    note: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "workload": self.workload,
+            "variant": self.variant,
             "metric": self.metric,
             "mode": self.mode,
             "test_name": self.test_name,
@@ -711,6 +815,7 @@ class ReplayMetricResult:
             "p_holm": self.p_holm,
             "region": self.region.value,
             "threshold": self.threshold.to_dict(),
+            "note": self.note,
         }
 
 
@@ -740,6 +845,15 @@ class ReplayReport:
     def has_regression(self) -> bool:
         return self.overall_region is OperatingRegion.REGRESSION_CONFIRMED
 
+    @property
+    def bisect_exit_code(self) -> int:
+        """Non-conflating exit code for bisect (0=win, 2=regression, 4=inconclusive)."""
+        if self.overall_region is OperatingRegion.REGRESSION_CONFIRMED:
+            return EXIT_REGRESSION
+        if self.overall_region is OperatingRegion.INCONCLUSIVE:
+            return EXIT_INCONCLUSIVE
+        return EXIT_OK
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "baseline_run_ids": list(self.baseline_run_ids),
@@ -755,6 +869,7 @@ class ReplayReport:
             "overall_region": self.overall_region.value,
             "has_regression": self.has_regression,
             "exit_code": self.exit_code,
+            "bisect_exit_code": self.bisect_exit_code,
             "baseline_non_ok_counts": dict(self.baseline_non_ok_counts),
             "candidate_non_ok_counts": dict(self.candidate_non_ok_counts),
             "unmatched_baseline": list(self.unmatched_baseline),
@@ -783,14 +898,21 @@ def load_receipt_series(
 
 def _extract_observations(
     envelopes: Sequence[ReceiptEnvelope],
+    *,
+    side_label: str,
+    variant_filter: str | None,
+    group_by_variant: bool,
 ) -> tuple[
-    dict[tuple[str, str], list[tuple[int | None, float]]],
+    dict[tuple[str, str | None, str], list[tuple[int | None, float]]],
     dict[str, int],
 ]:
-    obs: dict[tuple[str, str], list[tuple[int | None, float]]] = defaultdict(list)
+    obs: dict[tuple[str, str | None, str], list[tuple[int | None, float]]] = defaultdict(list)
     non_ok_counts: dict[str, int] = defaultdict(int)
+    seen_ok_variants: set[str] = set()
     for env in envelopes:
         for trial in env.trials:
+            if variant_filter is not None and trial.variant != variant_filter:
+                continue
             if trial.status is not TrialStatus.OK:
                 key = (
                     trial.skipped_reason.value
@@ -799,8 +921,17 @@ def _extract_observations(
                 )
                 non_ok_counts[key] += 1
                 continue
+            seen_ok_variants.add(trial.variant)
+            variant_key = trial.variant if group_by_variant else None
             for metric_name, val in trial.metrics.items():
-                obs[(trial.workload, metric_name)].append((trial.seed, float(val)))
+                obs[(trial.workload, variant_key, metric_name)].append((trial.seed, float(val)))
+
+    if not group_by_variant and len(seen_ok_variants) > 1:
+        variants_txt = ", ".join(sorted(seen_ok_variants))
+        raise ValueError(
+            f"{side_label} receipt series contains multiple OK variants ({variants_txt}); "
+            "pass --variant <name> or --group-by-variant to avoid silently pooling variants"
+        )
     return obs, dict(sorted(non_ok_counts.items()))
 
 
@@ -814,48 +945,59 @@ def _pair_values(
     base_vals = [v for _, v in base_obs]
     cand_vals = [v for _, v in cand_obs]
 
+    any_seed = any(s is not None for s in base_seeds) or any(s is not None for s in cand_seeds)
     seeds_unique_complete = (
         all(s is not None for s in base_seeds)
         and all(s is not None for s in cand_seeds)
         and len(set(base_seeds)) == len(base_seeds)
         and len(set(cand_seeds)) == len(cand_seeds)
     )
-    if seeds_unique_complete and set(base_seeds) == set(cand_seeds):
-        b_map = {int(s): v for s, v in base_obs if s is not None}
-        c_map = {int(s): v for s, v in cand_obs if s is not None}
-        ordered = sorted(b_map.keys())
-        if pairing == "unpaired":
-            return "unpaired", base_vals, cand_vals
-        return "paired", [b_map[k] for k in ordered], [c_map[k] for k in ordered]
+    seeds_match = seeds_unique_complete and set(base_seeds) == set(cand_seeds)
+
+    if pairing == "unpaired":
+        return "unpaired", base_vals, cand_vals
 
     if pairing == "paired":
+        if any_seed and not seeds_match:
+            raise ValueError(
+                "Paired mode refused mismatched, incomplete, or duplicate seeds between "
+                f"baseline ({base_seeds}) and candidate ({cand_seeds})"
+            )
+        if seeds_match:
+            b_map = {int(s): v for s, v in base_obs if s is not None}
+            c_map = {int(s): v for s, v in cand_obs if s is not None}
+            ordered = sorted(b_map.keys())
+            return "paired", [b_map[k] for k in ordered], [c_map[k] for k in ordered]
         if len(base_vals) != len(cand_vals):
             raise ValueError(
                 f"Paired mode requires matching counts (got {len(base_vals)} vs {len(cand_vals)})"
             )
         return "paired", base_vals, cand_vals
 
-    if pairing == "unpaired":
-        return "unpaired", base_vals, cand_vals
-
-    # auto mode: pair by order only when counts match and seeds do not conflict
-    if (
-        len(base_vals) == len(cand_vals)
-        and all(s is None for s in base_seeds)
-        and all(s is None for s in cand_seeds)
-    ):
-        return "paired", base_vals, cand_vals
+    # auto mode: pair ONLY on explicit matching unique non-None seeds; never silently by order
+    if seeds_match:
+        b_map = {int(s): v for s, v in base_obs if s is not None}
+        c_map = {int(s): v for s, v in cand_obs if s is not None}
+        ordered = sorted(b_map.keys())
+        return "paired", [b_map[k] for k in ordered], [c_map[k] for k in ordered]
     return "unpaired", base_vals, cand_vals
 
 
 def _overall_region_and_exit(regions: Sequence[OperatingRegion]) -> tuple[OperatingRegion, int]:
     if any(r is OperatingRegion.REGRESSION_CONFIRMED for r in regions):
-        return OperatingRegion.REGRESSION_CONFIRMED, 2
+        return OperatingRegion.REGRESSION_CONFIRMED, EXIT_REGRESSION
     if any(r is OperatingRegion.WIN_STAT_AND_PRACTICAL for r in regions):
-        return OperatingRegion.WIN_STAT_AND_PRACTICAL, 0
+        return OperatingRegion.WIN_STAT_AND_PRACTICAL, EXIT_OK
     if any(r is OperatingRegion.WIN_STAT_MARGINAL for r in regions):
-        return OperatingRegion.WIN_STAT_MARGINAL, 0
-    return OperatingRegion.INCONCLUSIVE, 0
+        return OperatingRegion.WIN_STAT_MARGINAL, EXIT_OK
+    return OperatingRegion.INCONCLUSIVE, EXIT_OK
+
+
+def _format_key(key: tuple[str, str | None, str]) -> str:
+    workload, variant_key, metric_name = key
+    if variant_key is None:
+        return f"{workload}:{metric_name}"
+    return f"{workload}::{variant_key}:{metric_name}"
 
 
 def compare_receipts(
@@ -868,12 +1010,19 @@ def compare_receipts(
     n_resamples: int = 10_000,
     seed: int = 0,
     pairing: PairingMode = "auto",
+    variant: str | None = None,
+    group_by_variant: bool = False,
     default_higher_is_better: bool | None = None,
     metric_directions: Mapping[str, bool] | None = None,
     min_abs_effect: float = 0.0,
     ci_excludes_zero: bool = True,
 ) -> ReplayReport:
-    """Compare baseline and candidate receipt series with Holm-Bonferroni correction."""
+    """Compare baseline and candidate receipt series with Holm-Bonferroni correction.
+
+    Enforces ``practical_pct`` symmetrically on both wins and regressions (a
+    statistically significant harm smaller than ``practical_pct`` classifies as
+    ``INCONCLUSIVE`` with an explicit note rather than false-alarming exit ``2``).
+    """
     if pairing not in {"auto", "paired", "unpaired"}:
         raise ValueError(f"Unsupported pairing mode: {pairing!r}")
     pct = _require_finite(practical_pct, "practical_pct")
@@ -885,17 +1034,27 @@ def compare_receipts(
     if not base_envs or not cand_envs:
         raise ValueError("baseline and candidate receipt series must be non-empty")
 
-    base_obs, base_non_ok = _extract_observations(base_envs)
-    cand_obs, cand_non_ok = _extract_observations(cand_envs)
+    base_obs, base_non_ok = _extract_observations(
+        base_envs,
+        side_label="baseline",
+        variant_filter=variant,
+        group_by_variant=group_by_variant,
+    )
+    cand_obs, cand_non_ok = _extract_observations(
+        cand_envs,
+        side_label="candidate",
+        variant_filter=variant,
+        group_by_variant=group_by_variant,
+    )
     common_keys = sorted(set(base_obs.keys()) & set(cand_obs.keys()))
     if not common_keys:
         raise ValueError("No common (workload, metric) observations found between receipts")
 
     unmatched_base = tuple(
-        f"{w}:{m}" for w, m in sorted(set(base_obs.keys()) - set(cand_obs.keys()))
+        _format_key(k) for k in sorted(set(base_obs.keys()) - set(cand_obs.keys()))
     )
     unmatched_cand = tuple(
-        f"{w}:{m}" for w, m in sorted(set(cand_obs.keys()) - set(base_obs.keys()))
+        _format_key(k) for k in sorted(set(cand_obs.keys()) - set(base_obs.keys()))
     )
 
     dir_map = dict(metric_directions) if metric_directions else {}
@@ -904,6 +1063,7 @@ def compare_receipts(
     pending: list[
         tuple[
             str,
+            str | None,
             str,
             Literal["paired", "unpaired"],
             TestMethod,
@@ -920,16 +1080,26 @@ def compare_receipts(
         ]
     ] = []
 
-    for idx, (workload, metric_name) in enumerate(common_keys):
-        full_key = f"{workload}:{metric_name}"
+    for idx, (workload, variant_key, metric_name) in enumerate(common_keys):
+        full_key = _format_key((workload, variant_key, metric_name))
+        wl_metric_key = f"{workload}:{metric_name}"
         if full_key in dir_map:
             hib = dir_map[full_key]
+        elif wl_metric_key in dir_map:
+            hib = dir_map[wl_metric_key]
         elif metric_name in dir_map:
             hib = dir_map[metric_name]
         elif default_higher_is_better is not None:
             hib = default_higher_is_better
         else:
-            hib = infer_higher_is_better(metric_name)
+            inferred = infer_higher_is_better(metric_name)
+            if inferred is None:
+                raise ValueError(
+                    f"Unknown optimization direction for metric {metric_name!r} "
+                    f"(workload {workload!r}); pass --metric-direction {metric_name}=higher|lower "
+                    "or --higher-is-better/--lower-is-better"
+                )
+            hib = inferred
 
         thresh = PracticalThreshold(
             min_abs_effect=min_abs_effect,
@@ -939,8 +1109,8 @@ def compare_receipts(
             ci_excludes_zero=ci_excludes_zero,
         )
         mode, b_vals, c_vals = _pair_values(
-            base_obs[(workload, metric_name)],
-            cand_obs[(workload, metric_name)],
+            base_obs[(workload, variant_key, metric_name)],
+            cand_obs[(workload, variant_key, metric_name)],
             pairing,
         )
         if mode == "paired":
@@ -952,10 +1122,13 @@ def compare_receipts(
                 n_resamples=n_resamples,
                 ci_level=ci_level,
                 seed=seed + idx,
+                exact_ties=True,
+                enforce_practical_on_regression=True,
             )
             pending.append(
                 (
                     workload,
+                    variant_key,
                     metric_name,
                     "paired",
                     "wilcoxon_signed_rank",
@@ -989,6 +1162,7 @@ def compare_receipts(
             pending.append(
                 (
                     workload,
+                    variant_key,
                     metric_name,
                     "unpaired",
                     "mann_whitney_u",
@@ -1005,11 +1179,12 @@ def compare_receipts(
                 )
             )
 
-    p_adjusted = holm_bonferroni([entry[12] for entry in pending])
+    p_adjusted = holm_bonferroni([entry[13] for entry in pending])
     results: list[ReplayMetricResult] = []
     for entry, p_holm in zip(pending, p_adjusted, strict=True):
         (
             workload,
+            variant_key,
             metric_name,
             mode,
             test_name,
@@ -1032,10 +1207,28 @@ def compare_receipts(
             p_value=p_raw,
             threshold=thresh,
             p_holm=p_holm,
+            enforce_practical_on_regression=True,
         )
+        raw_unbounded_region = classify_operating_region(
+            median_diff=estimate,
+            ci_low=ci_lo,
+            ci_high=ci_hi,
+            baseline_median=b_stats.median,
+            p_value=p_raw,
+            threshold=thresh,
+            p_holm=p_holm,
+            enforce_practical_on_regression=False,
+        )
+        note: str | None = None
+        if (
+            region is OperatingRegion.INCONCLUSIVE
+            and raw_unbounded_region is OperatingRegion.REGRESSION_CONFIRMED
+        ):
+            note = "stat_sig_negative_below_practical_threshold"
         results.append(
             ReplayMetricResult(
                 workload=workload,
+                variant=variant_key,
                 metric=metric_name,
                 mode=mode,
                 test_name=test_name,
@@ -1053,6 +1246,7 @@ def compare_receipts(
                 p_holm=p_holm,
                 region=region,
                 threshold=thresh,
+                note=note,
             )
         )
 
@@ -1078,21 +1272,26 @@ def compare_receipts(
     )
 
 
+def _escape_md_cell(text: str) -> str:
+    return text.replace("\r", " ").replace("\n", " ").replace("|", r"\|").replace("`", "'")
+
+
 def render_replay_markdown(report: ReplayReport) -> str:
     """Render a deterministic Markdown diff table for a ReplayReport."""
     ci_pct = round(report.ci_level * 100)
     lines = [
         f"# Replay Comparison — `{report.overall_region.value}`",
         "",
-        f"- **Baseline:** `{', '.join(report.baseline_run_ids)}` "
-        f"(git: `{', '.join(report.baseline_git_shas)}`)",
-        f"- **Candidate:** `{', '.join(report.candidate_run_ids)}` "
-        f"(git: `{', '.join(report.candidate_git_shas)}`)",
-        f"- **Policy:** practical >= `{report.practical_pct:.2f}%`, "
+        f"- **Baseline:** `{', '.join(_escape_md_cell(x) for x in report.baseline_run_ids)}` "
+        f"(git: `{', '.join(_escape_md_cell(x) for x in report.baseline_git_shas)}`)",
+        f"- **Candidate:** `{', '.join(_escape_md_cell(x) for x in report.candidate_run_ids)}` "
+        f"(git: `{', '.join(_escape_md_cell(x) for x in report.candidate_git_shas)}`)",
+        f"- **Policy:** practical >= `{report.practical_pct:.2f}%` (symmetric win & regression), "
         f"alpha=`{report.alpha}`, CI=`{ci_pct}%`, "
         f"resamples=`{report.n_resamples}`, seed=`{report.seed}`, "
         f"pairing=`{report.pairing_requested}` (Holm-Bonferroni across metrics)",
-        f"- **Exit Code:** `{report.exit_code}` (2 = `REGRESSION_CONFIRMED`, 0 = non-regression)",
+        f"- **Exit Code:** `{report.exit_code}` "
+        f"({EXIT_REGRESSION} = `REGRESSION_CONFIRMED`, {EXIT_OK} = non-regression)",
     ]
     if report.baseline_non_ok_counts or report.candidate_non_ok_counts:
         lines.append(
@@ -1113,25 +1312,27 @@ def render_replay_markdown(report: ReplayReport) -> str:
             f"{item.mode} ({'Wilcoxon' if item.test_name == 'wilcoxon_signed_rank' else 'MW-U'})"
         )
         rel_txt = "-" if item.improvement_rel is None else f"{item.improvement_rel:+.2%}"
+        wl_label = f"{item.workload}::{item.variant}" if item.variant is not None else item.workload
+        verdict_txt = f"`{item.region.value}`"
+        if item.note:
+            verdict_txt += f" ({_escape_md_cell(item.note)})"
         lines.append(
-            f"| `{item.workload}` | `{item.metric}` | {dir_label} | {mode_label} | "
+            f"| `{_escape_md_cell(wl_label)}` | `{_escape_md_cell(item.metric)}` | "
+            f"{dir_label} | {mode_label} | "
             f"{item.baseline.median:.4g} ({item.baseline.iqr:.4g}, n={item.baseline.n}) | "
             f"{item.candidate.median:.4g} ({item.candidate.iqr:.4g}, n={item.candidate.n}) | "
             f"{item.estimate:+.4g} [{item.ci_low:+.4g}, {item.ci_high:+.4g}] | "
-            f"{rel_txt} | {item.p_value:.4g} | {item.p_holm:.4g} | "
-            f"`{item.region.value}` |"
+            f"{rel_txt} | {item.p_value:.4g} | {item.p_holm:.4g} | {verdict_txt} |"
         )
     if report.unmatched_baseline or report.unmatched_candidate:
         lines.append("")
         lines.append("## Unmatched Metrics")
         if report.unmatched_baseline:
-            lines.append(
-                f"- Baseline only: {', '.join(f'`{m}`' for m in report.unmatched_baseline)}"
-            )
+            base_txt = ", ".join(f"`{_escape_md_cell(m)}`" for m in report.unmatched_baseline)
+            lines.append(f"- Baseline only: {base_txt}")
         if report.unmatched_candidate:
-            lines.append(
-                f"- Candidate only: {', '.join(f'`{m}`' for m in report.unmatched_candidate)}"
-            )
+            cand_txt = ", ".join(f"`{_escape_md_cell(m)}`" for m in report.unmatched_candidate)
+            lines.append(f"- Candidate only: {cand_txt}")
     return "\n".join(lines) + "\n"
 
 
@@ -1143,14 +1344,19 @@ def render_replay_markdown(report: ReplayReport) -> str:
 def _default_subprocess_runner(
     cmd: Sequence[str],
     cwd: Path | None,
+    *,
+    timeout_s: float = 300.0,
 ) -> subprocess.CompletedProcess[str]:
+    clean_env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_SCRUB_KEYS}
     return subprocess.run(
         list(cmd),
         cwd=None if cwd is None else str(cwd),
+        env=clean_env,
         capture_output=True,
         text=True,
         check=False,
         shell=False,
+        timeout=timeout_s,
     )
 
 
@@ -1160,6 +1366,19 @@ def _validate_git_ref(ref: str, name: str) -> str:
         raise ValueError(f"{name} must be a non-empty git ref")
     if cleaned.startswith("-"):
         raise ValueError(f"{name} cannot start with '-' (option injection refused): {cleaned!r}")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError(f"{name} contains forbidden whitespace or control chars: {cleaned!r}")
+    if ".." in cleaned or "@{" in cleaned or "\\" in cleaned:
+        raise ValueError(f"{name} contains forbidden ref sequence: {cleaned!r}")
+    if cleaned.startswith("/") or cleaned.endswith("/"):
+        raise ValueError(f"{name} cannot start or end with '/': {cleaned!r}")
+    return cleaned
+
+
+def _validate_commit_token(token: str, name: str) -> str:
+    cleaned = token.strip()
+    if not _SAFE_COMMIT_TOKEN_RE.fullmatch(cleaned) or ".." in cleaned:
+        raise ValueError(f"{name} must be a safe commit SHA/token without path chars: {token!r}")
     return cleaned
 
 
@@ -1170,6 +1389,15 @@ def _validate_worktree_isolation(repo_path: Path, worktree_root: Path) -> None:
         raise ValueError(
             f"worktree_root ({wt_res}) must be isolated outside repo_path ({repo_res})"
         )
+
+
+def _safe_worktree_path(worktree_root: Path, commit_token: str) -> Path:
+    safe_token = _validate_commit_token(commit_token, "commit")
+    wt_root_res = worktree_root.resolve()
+    candidate = (wt_root_res / f"bisect-{safe_token[:12]}").resolve()
+    if not candidate.is_relative_to(wt_root_res):
+        raise ValueError(f"Resolved worktree path {candidate} escaped worktree_root {wt_root_res}")
+    return candidate
 
 
 @dataclass(frozen=True, slots=True)
@@ -1186,10 +1414,19 @@ class BisectPlanConfig:
     thermal_gate: ThermalGateConfig | None = None
     max_steps: int = 16
     dry_run: bool = True
+    probe_good_endpoint: bool = True
 
     def __post_init__(self) -> None:
-        _validate_git_ref(self.good_ref, "good_ref")
-        _validate_git_ref(self.bad_ref, "bad_ref")
+        cleaned_good = _validate_git_ref(self.good_ref, "good_ref")
+        cleaned_bad = _validate_git_ref(self.bad_ref, "bad_ref")
+        object.__setattr__(self, "good_ref", cleaned_good)
+        object.__setattr__(self, "bad_ref", cleaned_bad)
+        resolved_repo = Path(self.repo_path).resolve()
+        resolved_wt = Path(self.worktree_root).resolve()
+        object.__setattr__(self, "repo_path", resolved_repo)
+        object.__setattr__(self, "worktree_root", resolved_wt)
+        if self.baseline_receipt is not None:
+            object.__setattr__(self, "baseline_receipt", Path(self.baseline_receipt).resolve())
         if not self.bench_command or not all(
             isinstance(tok, str) and tok for tok in self.bench_command
         ):
@@ -1198,7 +1435,7 @@ class BisectPlanConfig:
             raise ValueError("max_steps must be an integer >= 1")
         if _require_finite(self.practical_pct, "practical_pct") < 0.0:
             raise ValueError("practical_pct must be >= 0")
-        _validate_worktree_isolation(self.repo_path, self.worktree_root)
+        _validate_worktree_isolation(resolved_repo, resolved_wt)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1225,7 +1462,7 @@ class BisectPlanStep:
 
 @dataclass(frozen=True, slots=True)
 class BisectPlan:
-    """Deterministic dry-run bisect plan over a linear commit range."""
+    """Deterministic dry-run bisect plan over a linear first-parent commit range."""
 
     repo_path: str
     good_ref: str
@@ -1259,26 +1496,52 @@ def plan_bisect(
     commits: Sequence[str] | None = None,
     runner: SubprocessRunner | None = None,
 ) -> BisectPlan:
-    """Build a safe dry-run bisect plan using read-only git rev-list (or supplied commits)."""
+    """Build a safe dry-run bisect plan using read-only first-parent ancestry checks."""
     if commits is None:
         exec_fn = _default_subprocess_runner if runner is None else runner
+        anc_cmd = (
+            "git",
+            "-C",
+            str(config.repo_path),
+            "merge-base",
+            "--is-ancestor",
+            "--",
+            config.good_ref,
+            config.bad_ref,
+        )
+        anc_proc = exec_fn(anc_cmd, None)
+        if anc_proc.returncode != 0:
+            raise RuntimeError(
+                f"good_ref {config.good_ref!r} is not an ancestor of bad_ref {config.bad_ref!r} "
+                f"(rc={anc_proc.returncode}): {anc_proc.stderr.strip()}"
+            )
         rev_cmd = (
             "git",
             "-C",
             str(config.repo_path),
             "rev-list",
+            "--first-parent",
+            "--ancestry-path",
             "--reverse",
             f"{config.good_ref}..{config.bad_ref}",
+            "--",
         )
         proc = exec_fn(rev_cmd, None)
         if proc.returncode != 0:
             raise RuntimeError(f"git rev-list failed (rc={proc.returncode}): {proc.stderr.strip()}")
-        commit_list = tuple(line.strip() for line in proc.stdout.splitlines() if line.strip())
+        commit_list = tuple(
+            _validate_commit_token(line.strip(), "commit")
+            for line in proc.stdout.splitlines()
+            if line.strip()
+        )
     else:
-        commit_list = tuple(_validate_git_ref(c, f"commits[{i}]") for i, c in enumerate(commits))
+        commit_list = tuple(
+            _validate_commit_token(c, f"commits[{i}]") for i, c in enumerate(commits)
+        )
 
     n = len(commit_list)
-    est_steps = 0 if n <= 1 else math.ceil(math.log2(n))
+    overhead = 2 if config.probe_good_endpoint else 1
+    est_steps = 0 if n == 0 else math.ceil(math.log2(n)) + overhead
     first_mid = commit_list[(n - 1) // 2] if n >= 1 else None
 
     planned: list[BisectPlanStep] = []
@@ -1287,8 +1550,7 @@ def plan_bisect(
     while lo < hi and step_idx < config.max_steps:
         mid = (lo + hi) // 2
         sha = commit_list[mid]
-        short = sha[:12]
-        wt_path = str(config.worktree_root / f"bisect-{short}")
+        wt_path = _safe_worktree_path(config.worktree_root, sha)
         add_cmd = (
             "git",
             "-C",
@@ -1296,7 +1558,7 @@ def plan_bisect(
             "worktree",
             "add",
             "--detach",
-            wt_path,
+            str(wt_path),
             sha,
         )
         compare_cmd: tuple[str, ...] | None = None
@@ -1308,7 +1570,7 @@ def plan_bisect(
                 "--baseline",
                 str(config.baseline_receipt),
                 "--candidate",
-                str(Path(wt_path) / "candidate_receipt.json"),
+                str(wt_path / "candidate_receipt.json"),
                 "--practical-pct",
                 f"{config.practical_pct:.4g}",
             )
@@ -1316,13 +1578,12 @@ def plan_bisect(
             BisectPlanStep(
                 step_index=step_idx,
                 commit=sha,
-                worktree_path=wt_path,
+                worktree_path=str(wt_path),
                 worktree_add_cmd=add_cmd,
                 bench_cmd=config.bench_command,
                 compare_cmd=compare_cmd,
             )
         )
-        # Nominal path narrows upper half for deterministic worst-case preview
         hi = mid
         step_idx += 1
 
@@ -1338,7 +1599,7 @@ def plan_bisect(
         dry_run=config.dry_run,
         cleanup_note=(
             "Read-only plan: no worktree created or removed. "
-            "After inspection, delegate cleanup to the worktree reaper (never reset --hard)."
+            "After inspection, delegate cleanup to the worktree reaper."
         ),
     )
 
@@ -1351,7 +1612,7 @@ class BisectProbeOutcome:
     commit: str
     worktree_path: str
     exit_code: int
-    verdict: Literal["good", "bad", "skip_or_abort"]
+    verdict: Literal["good", "bad", "inconclusive", "skip_or_abort"]
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1367,7 +1628,7 @@ class BisectProbeOutcome:
 class BisectRunResult:
     """Result of executing (or dry-running) a bisect search over a BisectPlan."""
 
-    status: Literal["dry_run", "found", "aborted", "exhausted"]
+    status: Literal["dry_run", "found", "no_regression", "aborted", "exhausted"]
     culprit_commit: str | None
     probes: tuple[BisectProbeOutcome, ...]
     plan: BisectPlan
@@ -1388,11 +1649,12 @@ def run_bisect(
     commits: Sequence[str] | None = None,
     runner: SubprocessRunner | None = None,
 ) -> BisectRunResult:
-    """Execute isolated-worktree binary search using an injectable commit evaluator.
+    """Execute isolated-worktree binary search with endpoint verification.
 
     ``evaluate_commit(commit_sha, worktree_path)`` must return:
-      - ``0`` for non-regression (good)
-      - ``2`` for ``REGRESSION_CONFIRMED`` (bad)
+      - ``0`` (``EXIT_OK``) for confirmed non-regression (good)
+      - ``2`` (``EXIT_REGRESSION``) for ``REGRESSION_CONFIRMED`` (bad)
+      - ``4`` (``EXIT_INCONCLUSIVE``) for inconclusive (never treated as good!)
       - any other code to abort honestly (e.g., thermal rejection or harness failure)
     """
     exec_fn = _default_subprocess_runner if runner is None else runner
@@ -1401,17 +1663,27 @@ def run_bisect(
         return BisectRunResult(status="dry_run", culprit_commit=None, probes=(), plan=plan)
     if not plan.commits:
         return BisectRunResult(status="exhausted", culprit_commit=None, probes=(), plan=plan)
-    if len(plan.commits) == 1:
-        return BisectRunResult(status="found", culprit_commit=plan.commits[0], probes=(), plan=plan)
 
-    lo, hi = 0, len(plan.commits) - 1
     probes: list[BisectProbeOutcome] = []
     step_idx = 0
+    bad_confirmed: set[str] = set()
 
-    while lo < hi and step_idx < config.max_steps:
-        mid = (lo + hi) // 2
-        sha = plan.commits[mid]
-        wt_path = config.worktree_root / f"bisect-{sha[:12]}"
+    def _probe(
+        sha: str,
+        *,
+        dir_slug: str | None = None,
+    ) -> Literal["good", "bad", "inconclusive", "skip_or_abort"]:
+        nonlocal step_idx
+        if dir_slug is None:
+            wt_path = _safe_worktree_path(config.worktree_root, sha)
+        else:
+            safe_slug = _validate_commit_token(dir_slug, "dir_slug")
+            wt_root_res = config.worktree_root.resolve()
+            wt_path = (wt_root_res / f"bisect-{safe_slug}").resolve()
+            if not wt_path.is_relative_to(wt_root_res):
+                raise ValueError(
+                    f"Resolved worktree path {wt_path} escaped worktree_root {wt_root_res}"
+                )
         add_cmd = (
             "git",
             "-C",
@@ -1433,49 +1705,71 @@ def run_bisect(
                     verdict="skip_or_abort",
                 )
             )
-            return BisectRunResult(
-                status="aborted", culprit_commit=None, probes=tuple(probes), plan=plan
-            )
+            step_idx += 1
+            return "skip_or_abort"
 
         rc = evaluate_commit(sha, wt_path)
-        if rc == 2:
-            probes.append(
-                BisectProbeOutcome(
-                    step_index=step_idx,
-                    commit=sha,
-                    worktree_path=str(wt_path),
-                    exit_code=rc,
-                    verdict="bad",
-                )
-            )
-            hi = mid
-        elif rc == 0:
-            probes.append(
-                BisectProbeOutcome(
-                    step_index=step_idx,
-                    commit=sha,
-                    worktree_path=str(wt_path),
-                    exit_code=rc,
-                    verdict="good",
-                )
-            )
-            lo = mid + 1
+        if rc == EXIT_REGRESSION:
+            verdict: Literal["good", "bad", "inconclusive", "skip_or_abort"] = "bad"
+            bad_confirmed.add(sha)
+        elif rc == EXIT_OK:
+            verdict = "good"
+        elif rc == EXIT_INCONCLUSIVE:
+            verdict = "inconclusive"
         else:
-            probes.append(
-                BisectProbeOutcome(
-                    step_index=step_idx,
-                    commit=sha,
-                    worktree_path=str(wt_path),
-                    exit_code=rc,
-                    verdict="skip_or_abort",
-                )
+            verdict = "skip_or_abort"
+
+        probes.append(
+            BisectProbeOutcome(
+                step_index=step_idx,
+                commit=sha,
+                worktree_path=str(wt_path),
+                exit_code=rc,
+                verdict=verdict,
             )
+        )
+        step_idx += 1
+        return verdict
+
+    # Endpoint validation: confirm bad endpoint actually regresses first.
+    bad_sha = plan.commits[-1]
+    bad_verdict = _probe(bad_sha)
+    if bad_verdict == "good":
+        return BisectRunResult(
+            status="no_regression", culprit_commit=None, probes=tuple(probes), plan=plan
+        )
+    if bad_verdict != "bad":
+        return BisectRunResult(
+            status="aborted", culprit_commit=None, probes=tuple(probes), plan=plan
+        )
+
+    if config.probe_good_endpoint:
+        good_verdict = _probe(config.good_ref, dir_slug="good-endpoint")
+        if good_verdict != "good":
             return BisectRunResult(
                 status="aborted", culprit_commit=None, probes=tuple(probes), plan=plan
             )
-        step_idx += 1
 
-    if lo == hi:
+    if len(plan.commits) == 1:
+        return BisectRunResult(
+            status="found", culprit_commit=bad_sha, probes=tuple(probes), plan=plan
+        )
+
+    lo, hi = 0, len(plan.commits) - 1
+    while lo < hi and step_idx < config.max_steps:
+        mid = (lo + hi) // 2
+        sha = plan.commits[mid]
+        verdict = _probe(sha)
+        if verdict == "bad":
+            hi = mid
+        elif verdict == "good":
+            lo = mid + 1
+        else:
+            return BisectRunResult(
+                status="aborted", culprit_commit=None, probes=tuple(probes), plan=plan
+            )
+
+    if lo == hi and plan.commits[lo] in bad_confirmed:
         return BisectRunResult(
             status="found", culprit_commit=plan.commits[lo], probes=tuple(probes), plan=plan
         )

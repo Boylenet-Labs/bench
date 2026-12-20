@@ -146,7 +146,7 @@ def parse_pytest_benchmark(
                         variant=variant,
                         workload=workload,
                         status=TrialStatus.OK,
-                        seed=s_idx,
+                        seed=None,
                         duration_s=sample_s,
                         metrics={"time_s": sample_s},
                     )
@@ -197,7 +197,9 @@ def parse_pytest_benchmark(
         }
 
     units: dict[str, str] = {"time_s": "s"}
-    if any("ops_per_s" in t.metrics for t in trials):
+    if any("ops_per_s" in t.metrics for t in trials) or any(
+        k == "ops_per_s" or k.endswith(".ops_per_s") for k in summary_metrics
+    ):
         units["ops_per_s"] = "ops/s"
 
     metadata: dict[str, Any] = {

@@ -12,11 +12,13 @@ from boylenet_bench.adapters.common import (
     build_hardware_metadata,
     normalize_iso_utc,
     resolve_git_sha,
+    sanitize_command_label,
 )
 from boylenet_bench.receipts import (
     BenchmarkTrial,
     ReceiptEnvelope,
     ReceiptValidationError,
+    SkippedReason,
     StrictJsonError,
     TrialStatus,
     bytes_to_mib,
@@ -35,13 +37,18 @@ def _opt_float(value: Any, name: str) -> float | None:
     return out
 
 
-def _workload_label(entry: Mapping[str, Any], index: int) -> str:
-    cmd = str(entry.get("command", "")).strip() or f"command_{index}"
+def _workload_label(entry: Mapping[str, Any], index: int) -> tuple[str, str, list[str]]:
+    raw_cmd = str(entry.get("command", "")).strip() or f"command_{index}"
+    safe_cmd, omitted = sanitize_command_label(raw_cmd)
     params = entry.get("parameters")
     if isinstance(params, Mapping) and params:
-        suffix = ",".join(f"{k}={params[k]}" for k in sorted(params))
-        return f"{cmd} [{suffix}]"
-    return cmd
+        safe_parts: list[str] = []
+        for k in sorted(params):
+            val_txt, val_omitted = sanitize_command_label(str(params[k]))
+            omitted.extend(val_omitted)
+            safe_parts.append(f"{k}={val_txt}")
+        return f"{safe_cmd} [{','.join(safe_parts)}]", safe_cmd, sorted(set(omitted))
+    return safe_cmd, safe_cmd, sorted(set(omitted))
 
 
 def parse_hyperfine(
@@ -78,11 +85,13 @@ def parse_hyperfine(
     cases_meta: dict[str, dict[str, Any]] = {}
     multi = len(results) > 1
     seen_workloads: dict[str, int] = {}
+    omitted_opsec: list[str] = []
 
     for idx, entry in enumerate(results):
         if not isinstance(entry, Mapping):
             raise ReceiptValidationError(f"hyperfine results[{idx}] must be an object")
-        base_workload = _workload_label(entry, idx)
+        base_workload, safe_cmd, cmd_omitted = _workload_label(entry, idx)
+        omitted_opsec.extend(cmd_omitted)
         occ = seen_workloads.get(base_workload, 0)
         seen_workloads[base_workload] = occ + 1
         workload = base_workload if occ == 0 else f"{base_workload}#{occ}"
@@ -101,39 +110,56 @@ def parse_hyperfine(
                 times.append(num)
 
         mem_raw = entry.get("memory_usage_byte")
-        mem_bytes: list[float] = []
+        mem_bytes: list[float | None] = []
+        has_any_mem = False
         if isinstance(mem_raw, list):
             for m_idx, m_val in enumerate(mem_raw):
                 m_num = _opt_float(m_val, f"results[{idx}].memory_usage_byte[{m_idx}]")
                 if m_num is not None and m_num >= 0.0:
                     mem_bytes.append(m_num)
+                    has_any_mem = True
+                else:
+                    mem_bytes.append(None)
 
         exit_codes_raw = entry.get("exit_codes")
-        exit_codes: list[int] = []
+        exit_codes: list[int | None] = []
+        has_any_exit = False
         if isinstance(exit_codes_raw, list):
             for ec in exit_codes_raw:
                 if isinstance(ec, int) and not isinstance(ec, bool):
                     exit_codes.append(ec)
-        nonzero_exits = sum(1 for ec in exit_codes if ec != 0)
+                    has_any_exit = True
+                else:
+                    exit_codes.append(None)
+        nonzero_exits = sum(1 for ec in exit_codes if ec is not None and ec != 0)
 
         if times:
             for s_idx, t_sec in enumerate(times):
                 metrics: dict[str, float] = {"time_s": t_sec}
                 if s_idx < len(mem_bytes):
-                    metrics["memory_usage_mib"] = bytes_to_mib(mem_bytes[s_idx])
-                note_parts: list[str] = []
-                if s_idx < len(exit_codes) and exit_codes[s_idx] != 0:
-                    note_parts.append(f"exit_code={exit_codes[s_idx]}")
+                    mem_val = mem_bytes[s_idx]
+                    if mem_val is not None:
+                        metrics["memory_usage_mib"] = bytes_to_mib(mem_val)
+                ec_val = exit_codes[s_idx] if s_idx < len(exit_codes) else None
+                if ec_val is not None and ec_val != 0:
+                    trial_status = TrialStatus.FAILED
+                    skip_reason: SkippedReason | None = SkippedReason.FAILED_BENCHMARK
+                    trial_note: str | None = f"exit_code={ec_val}"
+                else:
+                    trial_status = TrialStatus.OK
+                    skip_reason = None
+                    trial_note = None
                 trials.append(
                     BenchmarkTrial(
                         trial_id=f"cmd{idx}-sample{s_idx}",
                         variant=variant,
                         workload=workload,
-                        status=TrialStatus.OK,
-                        seed=s_idx,
+                        status=trial_status,
+                        skipped_reason=skip_reason,
+                        seed=None,
                         duration_s=t_sec,
                         metrics=metrics,
-                        notes="; ".join(note_parts) if note_parts else None,
+                        notes=trial_note,
                     )
                 )
             sample_count: int | str = len(times)
@@ -150,10 +176,12 @@ def parse_hyperfine(
                     trial_id=f"cmd{idx}-summary0",
                     variant=variant,
                     workload=workload,
-                    status=TrialStatus.OK,
+                    status=TrialStatus.FAILED if nonzero_exits > 0 else TrialStatus.OK,
+                    skipped_reason=SkippedReason.FAILED_BENCHMARK if nonzero_exits > 0 else None,
                     duration_s=fallback if fallback >= 0.0 else None,
                     metrics={"time_s": fallback},
-                    notes="Summary record only; raw 'times' array unavailable.",
+                    notes="Summary record only; raw 'times' array unavailable."
+                    + (f"; nonzero_exit_count={nonzero_exits}" if nonzero_exits > 0 else ""),
                 )
             )
             sample_count = UNAVAILABLE
@@ -164,14 +192,22 @@ def parse_hyperfine(
             if fval is not None:
                 summary_metrics[f"{prefix}{field_name}_s"] = fval
 
+        safe_params: dict[str, Any] = {}
+        if isinstance(entry.get("parameters"), Mapping):
+            for pk, pv in entry["parameters"].items():
+                if isinstance(pv, str):
+                    safe_pv, pv_omitted = sanitize_command_label(pv)
+                    omitted_opsec.extend(pv_omitted)
+                    safe_params[str(pk)] = safe_pv
+                else:
+                    safe_params[str(pk)] = pv
+
         cases_meta[workload] = {
-            "command": str(entry.get("command", UNAVAILABLE)),
+            "command": safe_cmd if entry.get("command") is not None else UNAVAILABLE,
             "sample_count": sample_count,
-            "nonzero_exit_count": nonzero_exits if exit_codes else UNAVAILABLE,
-            "has_memory_usage_mib": bool(mem_bytes),
-            "parameters": dict(entry["parameters"])
-            if isinstance(entry.get("parameters"), Mapping)
-            else {},
+            "nonzero_exit_count": nonzero_exits if has_any_exit else UNAVAILABLE,
+            "has_memory_usage_mib": has_any_mem,
+            "parameters": safe_params,
         }
 
     units: dict[str, str] = {"time_s": "s"}
@@ -184,6 +220,7 @@ def parse_hyperfine(
         "metrics_units": units,
         "cases": cases_meta,
         "unavailable_fields": sorted(set(unavailable_fields)),
+        "opsec_omitted_fields": sorted(set(omitted_opsec)),
         "created_utc_source": "explicit" if created_utc else "adapter_ingest",
     }
 
