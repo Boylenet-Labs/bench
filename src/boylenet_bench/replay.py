@@ -58,18 +58,13 @@ _GIT_ENV_SCRUB_KEYS: Final[frozenset[str]] = frozenset(
 _SAFE_COMMIT_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _TOKEN_SPLIT_RE: Final[re.Pattern[str]] = re.compile(r"[.\-/\s_]+")
 
-# Lower-is-better noun/unit tokens checked BEFORE bare 's' or rate patterns so
-# metrics like ms_per_step, joules_per_sec, errors_per_s, https_failures always
-# classify as lower-is-better.
-_LOWER_STRONG_TOKENS: Final[frozenset[str]] = frozenset(
+# Cost/error/latency tokens ALWAYS classify lower-is-better even inside rate
+# names (e.g., ms_per_step, joules_per_sec, errors_per_s, https_failures).
+_LOWER_COST_TOKENS: Final[frozenset[str]] = frozenset(
     {
         "ms",
         "us",
         "ns",
-        "sec",
-        "secs",
-        "second",
-        "seconds",
         "duration",
         "latency",
         "lat",
@@ -117,10 +112,53 @@ _LOWER_STRONG_TOKENS: Final[frozenset[str]] = frozenset(
         "perplexity",
         "memory",
         "vram",
-        "mib",
-        "gib",
+    }
+)
+# Bare time/size unit tokens checked AFTER rate patterns so tokens_per_second,
+# samples_per_sec, bytes_per_s, bandwidth_mib_s, gib_s classify higher-is-better,
+# while standalone elapsed_sec, peak_mib, vram_gib, alloc_bytes classify lower.
+_LOWER_UNIT_TOKENS: Final[frozenset[str]] = frozenset(
+    {
+        "s",
+        "sec",
+        "secs",
+        "second",
+        "seconds",
         "byte",
         "bytes",
+        "mib",
+        "gib",
+    }
+)
+_RATE_TIME_DENOMS: Final[frozenset[str]] = frozenset({"s", "sec", "secs", "second", "seconds"})
+_RATE_WORK_NUMERATORS: Final[frozenset[str]] = frozenset(
+    {
+        "tok",
+        "token",
+        "tokens",
+        "op",
+        "ops",
+        "req",
+        "reqs",
+        "request",
+        "requests",
+        "sample",
+        "samples",
+        "predicted",
+        "eval",
+        "gen",
+        "decode",
+        "prefill",
+        "byte",
+        "bytes",
+        "kb",
+        "kib",
+        "mb",
+        "mib",
+        "gb",
+        "gib",
+        "tb",
+        "tib",
     }
 )
 _HIGHER_SINGLE_TOKENS: Final[frozenset[str]] = frozenset(
@@ -138,39 +176,13 @@ _HIGHER_SINGLE_TOKENS: Final[frozenset[str]] = frozenset(
         "qps",
         "rps",
         "fps",
+        "ops",
         "score",
         "accuracy",
         "acc",
     }
 )
-_HIGHER_RATE_PAIRS: Final[frozenset[tuple[str, str]]] = frozenset(
-    {
-        ("tok", "s"),
-        ("tokens", "s"),
-        ("ops", "s"),
-        ("req", "s"),
-        ("reqs", "s"),
-        ("sample", "s"),
-        ("samples", "s"),
-        ("gb", "s"),
-        ("mb", "s"),
-        ("gib", "s"),
-        ("mib", "s"),
-    }
-)
-_HIGHER_RATE_TRIPLES: Final[frozenset[tuple[str, str, str]]] = frozenset(
-    {
-        ("tok", "per", "s"),
-        ("tokens", "per", "s"),
-        ("ops", "per", "s"),
-        ("req", "per", "s"),
-        ("reqs", "per", "s"),
-        ("sample", "per", "s"),
-        ("samples", "per", "s"),
-        ("gb", "per", "s"),
-        ("mb", "per", "s"),
-    }
-)
+_HIGHER_COMPOUND_NAMES: Final[frozenset[str]] = frozenset({"min_op", "avg_op", "max_op"})
 
 
 def _require_finite(value: Any, name: str) -> float:
@@ -228,22 +240,30 @@ def infer_higher_is_better(metric_name: str) -> bool | None:
     Returns ``True`` (higher is better), ``False`` (lower is better), or ``None``
     when the metric name is ambiguous/unknown so callers can fail closed.
     """
-    tokens = [tok for tok in _TOKEN_SPLIT_RE.split(metric_name.strip().lower()) if tok]
+    normalized = metric_name.strip().lower()
+    tokens = [tok for tok in _TOKEN_SPLIT_RE.split(normalized) if tok]
     if not tokens:
         return None
     token_set = set(tokens)
-    if token_set & _LOWER_STRONG_TOKENS:
+    if token_set & _LOWER_COST_TOKENS:
         return False
+    if normalized in _HIGHER_COMPOUND_NAMES:
+        return True
     if token_set & _HIGHER_SINGLE_TOKENS:
         return True
-    if any((tokens[i], tokens[i + 1]) in _HIGHER_RATE_PAIRS for i in range(len(tokens) - 1)):
+    if any(
+        tokens[i] in _RATE_WORK_NUMERATORS and tokens[i + 1] in _RATE_TIME_DENOMS
+        for i in range(len(tokens) - 1)
+    ):
         return True
     if any(
-        (tokens[i], tokens[i + 1], tokens[i + 2]) in _HIGHER_RATE_TRIPLES
+        tokens[i] in _RATE_WORK_NUMERATORS
+        and tokens[i + 1] == "per"
+        and tokens[i + 2] in _RATE_TIME_DENOMS
         for i in range(len(tokens) - 2)
     ):
         return True
-    if "s" in token_set:
+    if token_set & _LOWER_UNIT_TOKENS:
         return False
     return None
 
@@ -1573,6 +1593,7 @@ def plan_bisect(
                 str(wt_path / "candidate_receipt.json"),
                 "--practical-pct",
                 f"{config.practical_pct:.4g}",
+                "--bisect-exit-codes",
             )
         planned.append(
             BisectPlanStep(

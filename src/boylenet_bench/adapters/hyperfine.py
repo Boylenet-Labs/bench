@@ -132,6 +132,7 @@ def parse_hyperfine(
                 else:
                     exit_codes.append(None)
         nonzero_exits = sum(1 for ec in exit_codes if ec is not None and ec != 0)
+        null_exits = sum(1 for ec in exit_codes if ec is None)
 
         if times:
             for s_idx, t_sec in enumerate(times):
@@ -140,11 +141,20 @@ def parse_hyperfine(
                     mem_val = mem_bytes[s_idx]
                     if mem_val is not None:
                         metrics["memory_usage_mib"] = bytes_to_mib(mem_val)
-                ec_val = exit_codes[s_idx] if s_idx < len(exit_codes) else None
-                if ec_val is not None and ec_val != 0:
-                    trial_status = TrialStatus.FAILED
-                    skip_reason: SkippedReason | None = SkippedReason.FAILED_BENCHMARK
-                    trial_note: str | None = f"exit_code={ec_val}"
+                if isinstance(exit_codes_raw, list) and s_idx < len(exit_codes):
+                    ec_val = exit_codes[s_idx]
+                    if ec_val is None:
+                        trial_status = TrialStatus.FAILED
+                        skip_reason: SkippedReason | None = SkippedReason.FAILED_BENCHMARK
+                        trial_note: str | None = "exit_code=null"
+                    elif ec_val != 0:
+                        trial_status = TrialStatus.FAILED
+                        skip_reason = SkippedReason.FAILED_BENCHMARK
+                        trial_note = f"exit_code={ec_val}"
+                    else:
+                        trial_status = TrialStatus.OK
+                        skip_reason = None
+                        trial_note = None
                 else:
                     trial_status = TrialStatus.OK
                     skip_reason = None
@@ -176,12 +186,21 @@ def parse_hyperfine(
                     trial_id=f"cmd{idx}-summary0",
                     variant=variant,
                     workload=workload,
-                    status=TrialStatus.FAILED if nonzero_exits > 0 else TrialStatus.OK,
-                    skipped_reason=SkippedReason.FAILED_BENCHMARK if nonzero_exits > 0 else None,
+                    status=(
+                        TrialStatus.FAILED
+                        if (nonzero_exits > 0 or null_exits > 0)
+                        else TrialStatus.OK
+                    ),
+                    skipped_reason=(
+                        SkippedReason.FAILED_BENCHMARK
+                        if (nonzero_exits > 0 or null_exits > 0)
+                        else None
+                    ),
                     duration_s=fallback if fallback >= 0.0 else None,
                     metrics={"time_s": fallback},
                     notes="Summary record only; raw 'times' array unavailable."
-                    + (f"; nonzero_exit_count={nonzero_exits}" if nonzero_exits > 0 else ""),
+                    + (f"; nonzero_exit_count={nonzero_exits}" if nonzero_exits > 0 else "")
+                    + (f"; null_exit_count={null_exits}" if null_exits > 0 else ""),
                 )
             )
             sample_count = UNAVAILABLE
@@ -205,7 +224,8 @@ def parse_hyperfine(
         cases_meta[workload] = {
             "command": safe_cmd if entry.get("command") is not None else UNAVAILABLE,
             "sample_count": sample_count,
-            "nonzero_exit_count": nonzero_exits if has_any_exit else UNAVAILABLE,
+            "nonzero_exit_count": nonzero_exits if (has_any_exit or null_exits) else UNAVAILABLE,
+            "null_exit_count": null_exits if isinstance(exit_codes_raw, list) else UNAVAILABLE,
             "has_memory_usage_mib": has_any_mem,
             "parameters": safe_params,
         }

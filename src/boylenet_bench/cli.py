@@ -380,7 +380,7 @@ def _cmd_replay_compare(args: argparse.Namespace) -> int:
         print(dumps_json_strict(report.to_dict()))
     else:
         print(render_replay_markdown(report), end="")
-    return report.exit_code
+    return report.bisect_exit_code if args.bisect_exit_codes else report.exit_code
 
 
 def _cmd_replay_bisect_plan(args: argparse.Namespace) -> int:
@@ -713,6 +713,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-throttled-ok",
         action="store_true",
         help="Allow status='ok' trials even when NVML throttling is recorded.",
+    )
+    p_rcmp.add_argument(
+        "--bisect-exit-codes",
+        action="store_true",
+        help=(
+            "Emit non-conflating bisect exit codes (0=win, 2=REGRESSION_CONFIRMED, 4=INCONCLUSIVE)."
+        ),
     )
     p_rcmp.add_argument("--json-out", help="Write strict RFC 8259 JSON report to path.")
     p_rcmp.add_argument("--md-out", help="Write Markdown diff table report to path.")

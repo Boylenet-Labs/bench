@@ -156,6 +156,16 @@ def test_f1_exact_tied_mann_whitney_and_wilcoxon() -> None:
     assert math.isclose(w_res.p_value, 2.0 / 32.0, rel_tol=1e-12)
     assert w_res.p_value >= 0.0625
 
+    # N6: exact Pratt signed-rank DP at small n ([0]*6 vs [0,1,2,3,4,5] -> p = 2/32 = 0.0625)
+    p_res = wilcoxon_signed_rank(
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+        zero_method="pratt",
+    )
+    assert p_res.method == "exact_pratt"
+    assert p_res.n_zeros == 1
+    assert math.isclose(p_res.p_value, 2.0 / 32.0, rel_tol=1e-12)
+
     # Untied exact textbook check: [1,2,3] vs [4,5,6] => U=0, p = 0.1
     untied = mann_whitney_u([1.0, 2.0, 3.0], [4.0, 5.0, 6.0])
     assert untied.method == "exact"
@@ -209,11 +219,21 @@ def test_f2_adapted_five_rep_llama_bench_regression_confirms_exit_2() -> None:
 def test_f11_infer_higher_is_better_tokenized_and_fail_closed() -> None:
     for higher in (
         "throughput_tok_s",
+        "tokens_per_second",
+        "requests_per_second",
+        "samples_per_sec",
+        "predicted_per_second",
+        "bytes_per_s",
+        "bandwidth_mib_s",
+        "gib_s",
+        "mib_s",
         "gflops",
         "gops",
         "gb_s",
         "ops_per_s",
-        "tokens_per_s",
+        "ops",
+        "avg_op",
+        "min_op",
         "speedup",
     ):
         assert infer_higher_is_better(higher) is True, higher
@@ -221,6 +241,11 @@ def test_f11_infer_higher_is_better_tokenized_and_fail_closed() -> None:
     for lower in (
         "duration_ms",
         "time_s",
+        "elapsed_sec",
+        "runtime_seconds",
+        "peak_mib",
+        "vram_gib",
+        "alloc_bytes",
         "energy_j",
         "power_w",
         "ms_per_step",
@@ -347,6 +372,23 @@ def test_compare_receipts_regions_holm_and_f10_practical_regression() -> None:
     assert tiny_report.exit_code == EXIT_OK
     assert tiny_report.bisect_exit_code == EXIT_INCONCLUSIVE
     assert tiny_report.results[0].note == "stat_sig_negative_below_practical_threshold"
+
+    # N4: regression from 0.0 baseline (0 -> ~5.8 errors_per_s) MUST return REGRESSION_CONFIRMED
+    zero_base = _receipt(
+        run_id="zb",
+        git_sha="aaa",
+        variant="b",
+        trials=_metric_trials("b", "w", {"errors_per_s": [0.0] * 6}),
+    )
+    nonzero_cand = _receipt(
+        run_id="zc",
+        git_sha="bbb",
+        variant="c",
+        trials=_metric_trials("c", "w", {"errors_per_s": [5.5, 5.7, 5.8, 5.9, 6.0, 6.2]}),
+    )
+    zero_report = compare_receipts(zero_base, nonzero_cand, practical_pct=3.0, n_resamples=500)
+    assert zero_report.overall_region is OperatingRegion.REGRESSION_CONFIRMED
+    assert zero_report.exit_code == EXIT_REGRESSION
 
     # Holm-Bonferroni flip test: 2 metrics where raw p < 0.05 flips to p_holm >= 0.05
     hb = _receipt(
@@ -661,6 +703,8 @@ def test_f5_f5b_f6_f12_f13_bisect_safety_and_endpoints(
     assert "--is-ancestor" in recorded_cmds[0]
     assert "--first-parent" in recorded_cmds[1]
     assert "--ancestry-path" in recorded_cmds[1]
+    assert plan.planned_steps[0].compare_cmd is not None
+    assert "--bisect-exit-codes" in plan.planned_steps[0].compare_cmd
     assert all(Path(s.worktree_path).is_relative_to(wt_root.resolve()) for s in plan.planned_steps)
     all_step_cmds = [
         tok
@@ -861,6 +905,25 @@ def test_f4_cli_replay_end_to_end_and_exit_codes(
     )
     assert rc_inc == EXIT_OK
     assert "INCONCLUSIVE" in capsys.readouterr().out
+
+    # N5: --bisect-exit-codes emits EXIT_INCONCLUSIVE (4) on INCONCLUSIVE
+    rc_inc_bisect = main(
+        [
+            "replay",
+            "compare",
+            "--baseline",
+            str(base_file),
+            "--candidate",
+            str(inc_file),
+            "--practical-pct",
+            "3.0",
+            "--n-resamples",
+            "500",
+            "--bisect-exit-codes",
+        ]
+    )
+    assert rc_inc_bisect == EXIT_INCONCLUSIVE
+    capsys.readouterr()
 
     # bisect-plan offline
     rc_bp = main(

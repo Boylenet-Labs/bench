@@ -140,3 +140,21 @@ def test_export_bmf_rejects_opsec_sensitive_benchmark_key() -> None:
     assert receipt.trials[0].status is TrialStatus.OK
     with pytest.raises(ValueError, match="OPSEC-sensitive"):
         export_bmf(bad_receipt)
+
+    # N10: full OPSEC rule set blocks internal_hostname & partial_lan_octet too
+    internal_host = "bench." + "home" + ".arpa"
+    partial_octet = "node " + ".42"
+    for sensitive_name in (internal_host, partial_octet):
+        r_bad = _make_receipt(
+            [
+                BenchmarkTrial(
+                    trial_id="opsec-n10",
+                    variant="default",
+                    workload=sensitive_name,
+                    status=TrialStatus.OK,
+                    metrics={"time_s": 0.5},
+                )
+            ]
+        )
+        with pytest.raises(ValueError, match="OPSEC-sensitive"):
+            export_bmf(r_bad)

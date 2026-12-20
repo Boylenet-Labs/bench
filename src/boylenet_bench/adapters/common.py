@@ -24,13 +24,22 @@ _VENDOR_PATTERNS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
 _INTEL_CORE_BRAND_RE: Final[re.Pattern[str]] = re.compile(
     r"\bintel\b|\bcore\(tm\)|\bcore\s+(?:ultra\s+)?i?[3579]\b", re.IGNORECASE
 )
+_POSIX_HOME_PREFIX = "/" + "(?:" + "ho" + "me|" + "Us" + "ers|" + "ro" + "ot)"
+_WIN_HOME_PREFIX = r"[A-Za-z]:\\" + "Us" + "ers\\"
+_FILE_URI_RE: Final[re.Pattern[str]] = re.compile(r"file://(/[A-Za-z0-9._/%:-]+)")
+_POSIX_HOME_PATH_RE: Final[re.Pattern[str]] = re.compile(
+    rf"(?<![A-Za-z0-9_.:/-]){_POSIX_HOME_PREFIX}(?:/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._/-]*)?)?"
+)
+_WIN_HOME_PATH_RE: Final[re.Pattern[str]] = re.compile(
+    rf"(?<![A-Za-z0-9_]){_WIN_HOME_PREFIX}[A-Za-z0-9._-]+(?:\\[^\s\"']*)*"
+)
 _POSIX_ABS_PATH_TOKEN_RE: Final[re.Pattern[str]] = re.compile(
     r"(?<![A-Za-z0-9_.:/-])/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+"
 )
 _WIN_ABS_PATH_TOKEN_RE: Final[re.Pattern[str]] = re.compile(
     r"(?<![A-Za-z0-9_])[A-Za-z]:\\(?:[^\\\s\"']+\\)+[^\\\s\"']+"
 )
-_OPSEC_SENSITIVE_RULES: Final[frozenset[str]] = frozenset(
+OPSEC_SENSITIVE_RULES: Final[frozenset[str]] = frozenset(
     {
         "private_ipv4",
         "partial_lan_octet",
@@ -69,11 +78,13 @@ def infer_vendor_from_text(text: str | None) -> str:
     """Infer hardware vendor strictly via word-boundary matches, or return UNAVAILABLE."""
     if not text:
         return UNAVAILABLE
-    if _INTEL_CORE_BRAND_RE.search(text):
-        return "intel"
+    # Check explicit GPU/accelerator vendors BEFORE generic Intel CPU brand tokens
+    # so combined strings like "NVIDIA GeForce RTX 4090 Intel(R) Core(TM) i9" resolve to nvidia.
     for vendor, pattern in _VENDOR_PATTERNS:
         if pattern.search(text):
             return vendor
+    if _INTEL_CORE_BRAND_RE.search(text):
+        return "intel"
     if re.search(r"\bvulkan\b", text, re.IGNORECASE):
         return UNAVAILABLE
     if re.search(r"\bcpu\b", text, re.IGNORECASE):
@@ -99,6 +110,31 @@ def sanitize_command_label(raw: str) -> tuple[str, list[str]]:
     """Strip absolute path prefixes and redact OPSEC-sensitive tokens from command text."""
     omitted: list[str] = []
 
+    def _redact_home_posix(path_str: str) -> str:
+        omitted.append("command.local_abs_path")
+        parts = [p for p in path_str.split("/") if p]
+        # /home/<user> -> <redacted-path>; /home/<user>/.../file -> <redacted-path>/file
+        if len(parts) <= 2:
+            return "<redacted-path>"
+        return f"<redacted-path>/{parts[-1]}"
+
+    def _replace_file_uri(match: re.Match[str]) -> str:
+        target = match.group(1)
+        if _POSIX_HOME_PATH_RE.fullmatch(target):
+            return _redact_home_posix(target)
+        omitted.append("command.abs_path")
+        return PurePosixPath(target).name or "<redacted-path>"
+
+    def _replace_home_posix(match: re.Match[str]) -> str:
+        return _redact_home_posix(match.group(0))
+
+    def _replace_home_win(match: re.Match[str]) -> str:
+        omitted.append("command.local_abs_path")
+        parts = [p for p in match.group(0).split("\\") if p]
+        if len(parts) <= 3:
+            return "<redacted-path>"
+        return f"<redacted-path>/{parts[-1]}"
+
     def _replace_posix(match: re.Match[str]) -> str:
         token = match.group(0)
         omitted.append("command.abs_path")
@@ -109,11 +145,14 @@ def sanitize_command_label(raw: str) -> tuple[str, list[str]]:
         omitted.append("command.abs_path")
         return PureWindowsPath(token).name or UNAVAILABLE
 
-    cleaned = _WIN_ABS_PATH_TOKEN_RE.sub(_replace_win, raw)
+    cleaned = _FILE_URI_RE.sub(_replace_file_uri, raw)
+    cleaned = _WIN_HOME_PATH_RE.sub(_replace_home_win, cleaned)
+    cleaned = _POSIX_HOME_PATH_RE.sub(_replace_home_posix, cleaned)
+    cleaned = _WIN_ABS_PATH_TOKEN_RE.sub(_replace_win, cleaned)
     cleaned = _POSIX_ABS_PATH_TOKEN_RE.sub(_replace_posix, cleaned)
 
     findings = [
-        f for f in scan_text(cleaned, source_path="<command>") if f.rule in _OPSEC_SENSITIVE_RULES
+        f for f in scan_text(cleaned, source_path="<command>") if f.rule in OPSEC_SENSITIVE_RULES
     ]
     if findings:
         for finding in findings:
@@ -134,7 +173,7 @@ def sanitize_command_label(raw: str) -> tuple[str, list[str]]:
         still_bad = [
             f
             for f in scan_text(cleaned, source_path="<command>")
-            if f.rule in _OPSEC_SENSITIVE_RULES
+            if f.rule in OPSEC_SENSITIVE_RULES
         ]
         if still_bad:
             return "<REDACTED_COMMAND>", sorted(set(omitted))

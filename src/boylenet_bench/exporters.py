@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
+from boylenet_bench.adapters.common import OPSEC_SENSITIVE_RULES
 from boylenet_bench.opsec import scan_text
 from boylenet_bench.receipts import (
     ReceiptEnvelope,
@@ -158,18 +159,12 @@ def export_bmf(
     qualify_variant = len(distinct_variants) > 1 if include_variant is None else include_variant
 
     grouped: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
-    sensitive_rules = {
-        "local_abs_path",
-        "private_ipv4",
-        "secret_token",
-        "gpu_uuid",
-        "mac_address",
-        "non_noreply_email",
-    }
     for trial in ok_trials:
         bench_key = f"{trial.workload}::{trial.variant}" if qualify_variant else trial.workload
         key_findings = [
-            f for f in scan_text(bench_key, source_path="<bmf_key>") if f.rule in sensitive_rules
+            f
+            for f in scan_text(bench_key, source_path="<bmf_key>")
+            if f.rule in OPSEC_SENSITIVE_RULES
         ]
         if key_findings:
             rules = ", ".join(sorted({f.rule for f in key_findings}))

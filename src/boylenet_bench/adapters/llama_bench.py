@@ -120,8 +120,15 @@ def parse_llama_bench(
     backends = str(first["backends"]).strip() if first.get("backends") else ""
 
     device_model = gpu_info or cpu_info or None
-    vendor_hint = " ".join(part for part in (gpu_info, backends, cpu_info) if part)
-    device_vendor = infer_vendor_from_text(vendor_hint)
+    if gpu_info:
+        device_vendor = infer_vendor_from_text(gpu_info)
+        if device_vendor == UNAVAILABLE and backends:
+            device_vendor = infer_vendor_from_text(backends)
+        if device_vendor == UNAVAILABLE and cpu_info:
+            device_vendor = infer_vendor_from_text(cpu_info)
+    else:
+        vendor_hint = " ".join(part for part in (backends, cpu_info) if part)
+        device_vendor = infer_vendor_from_text(vendor_hint)
 
     detected_commit = str(first["build_commit"]).strip() if first.get("build_commit") else None
     resolved_sha, sha_missing = resolve_git_sha(detected_commit, git_sha)

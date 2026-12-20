@@ -271,10 +271,67 @@ def test_f2_f7_f9_f15_f16_f17_f20_adapter_regressions() -> None:
     assert "memory_usage_mib" not in hf.trials[0].metrics
     assert hf.trials[1].metrics["memory_usage_mib"] == pytest.approx(1.0)
     assert hf.trials[2].metrics["memory_usage_mib"] == pytest.approx(2.0)
-    assert hf.trials[0].status is TrialStatus.OK
+    assert hf.trials[0].status is TrialStatus.FAILED
+    assert hf.trials[0].skipped_reason is SkippedReason.FAILED_BENCHMARK
+    assert hf.trials[0].notes == "exit_code=null"
     assert hf.trials[1].status is TrialStatus.OK
     assert hf.trials[2].status is TrialStatus.FAILED
     assert hf.trials[2].notes == "exit_code=1"
+
+
+def test_n2_n3_n9_adapter_regressions() -> None:
+    from boylenet_bench.adapters.common import infer_vendor_from_text, sanitize_command_label
+
+    # N2: explicit GPU vendor wins over Intel CPU brand tokens
+    assert infer_vendor_from_text("NVIDIA GeForce RTX 4090 Intel(R) Core(TM) i9-14900K") == "nvidia"
+    lb_mix = parse_llama_bench(
+        json.dumps(
+            [
+                {
+                    "gpu_info": "NVIDIA GeForce RTX 4090",
+                    "cpu_info": "Intel(R) Core(TM) i9-14900K",
+                    "backends": "CUDA",
+                    "n_prompt": 16,
+                    "n_gen": 0,
+                    "samples_ts": [100.0, 101.0, 102.0],
+                }
+            ]
+        )
+    )
+    assert lb_mix.hardware.device_model == "NVIDIA GeForce RTX 4090"
+    assert lb_mix.hardware.device_vendor == "nvidia"
+
+    # N3: signal-killed (exit_code=null) hyperfine sample MUST be TrialStatus.FAILED
+    hf_sig = parse_hyperfine(
+        json.dumps(
+            {
+                "results": [
+                    {
+                        "command": "synth-crash",
+                        "times": [0.1, 0.2],
+                        "exit_codes": [None, 0],
+                    }
+                ]
+            }
+        )
+    )
+    assert hf_sig.trials[0].status is TrialStatus.FAILED
+    assert hf_sig.trials[0].skipped_reason is SkippedReason.FAILED_BENCHMARK
+    assert hf_sig.trials[0].notes == "exit_code=null"
+    assert hf_sig.trials[1].status is TrialStatus.OK
+    assert hf_sig.metadata["cases"]["synth-crash"]["null_exit_count"] == 1
+
+    # N9: file:// URI and bare home-dir path redact username segment cleanly
+    home_prefix = "/" + "ho" + "me/alice"
+    cleaned_uri, omitted_uri = sanitize_command_label(f"file://{home_prefix}/tool")
+    assert "alice" not in cleaned_uri
+    assert cleaned_uri == "<redacted-path>/tool"
+    assert "command.local_abs_path" in omitted_uri
+
+    cleaned_home, omitted_home = sanitize_command_label(home_prefix)
+    assert "alice" not in cleaned_home
+    assert cleaned_home == "<redacted-path>"
+    assert "command.local_abs_path" in omitted_home
 
 
 def test_adapt_file_dispatch_all_four() -> None:

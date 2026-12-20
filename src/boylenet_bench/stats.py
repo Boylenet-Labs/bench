@@ -407,6 +407,29 @@ def wilcoxon_signed_rank(
         has_ties = bool(all_tie_counts)
         t_stat = min(w_plus, w_minus)
 
+        pratt_limit = exact_threshold if exact_ties else exact_ties_max_n
+        use_exact_pratt = n_eff <= pratt_limit and (exact_ties or n_total <= pratt_limit)
+        if use_exact_pratt:
+            nz_doubled_ranks = [
+                round(r * 2.0) for d, r in zip(diffs, ranks, strict=True) if d != 0.0
+            ]
+            w2_plus_obs = sum(
+                dr for d, dr in zip(nonzero_diffs, nz_doubled_ranks, strict=True) if d > 0.0
+            )
+            p_value = _wilcoxon_exact_tied_two_sided(nz_doubled_ranks, w2_plus_obs)
+            return WilcoxonResult(
+                statistic=t_stat,
+                w_plus=w_plus,
+                w_minus=w_minus,
+                p_value=p_value,
+                n_total=n_total,
+                n_effective=n_eff,
+                n_zeros=n_zeros,
+                method="exact_pratt",
+                has_ties=has_ties,
+                zero_method=zero_method,
+            )
+
         mean = n_total * (n_total + 1) / 4.0 - n_zeros * (n_zeros + 1) / 4.0
         var = (
             n_total * (n_total + 1) * (2 * n_total + 1) / 24.0
@@ -588,8 +611,10 @@ def classify_operating_region(
             harm = -improvement
             abs_ok = harm >= threshold.min_abs_effect
             if threshold.min_rel_effect > 0.0:
+                # From a 0.0 baseline (e.g. 0 -> 5.8 errors_per_s), any strictly
+                # positive harm represents infinite relative regression.
                 rel_ok = (
-                    False
+                    harm > 0.0
                     if baseline_median == 0.0
                     else (harm / abs(baseline_median)) >= threshold.min_rel_effect
                 )
