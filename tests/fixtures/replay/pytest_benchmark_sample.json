@@ -1,0 +1,45 @@
+{
+  "machine_info": {
+    "node": "synthetic-ci-runner",
+    "processor": "x86_64",
+    "machine": "x86_64",
+    "python_version": "3.12.7",
+    "system": "Linux",
+    "release": "6.x",
+    "cpu": {
+      "brand_raw": "Synthetic 8-Core CPU",
+      "count": 8
+    }
+  },
+  "commit_info": {
+    "id": "0123456789abcdef0123456789abcdef01234567",
+    "time": "2026-12-20T12:00:00+00:00",
+    "branch": "main",
+    "dirty": false
+  },
+  "datetime": "2026-12-20T12:01:02.123456",
+  "benchmarks": [
+    {
+      "group": "codec",
+      "name": "test_pack_tensor",
+      "fullname": "tests/test_codec.py::test_pack_tensor",
+      "params": null,
+      "stats": {
+        "min": 0.0010,
+        "max": 0.0015,
+        "mean": 0.0012,
+        "stddev": 0.00018,
+        "rounds": 5,
+        "median": 0.0012,
+        "iqr": 0.0002,
+        "q1": 0.0011,
+        "q3": 0.0013,
+        "ops": 833.33,
+        "total": 0.006,
+        "iterations": 1,
+        "data": [0.0010, 0.0011, 0.0012, 0.0013, 0.0015]
+      }
+    }
+  ],
+  "version": "5.3.0"
+}

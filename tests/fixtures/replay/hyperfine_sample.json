@@ -1,0 +1,30 @@
+{
+  "results": [
+    {
+      "command": "synth-encode --mode=fast",
+      "mean": 0.104,
+      "stddev": 0.002,
+      "median": 0.104,
+      "user": 0.095,
+      "system": 0.008,
+      "min": 0.101,
+      "max": 0.107,
+      "times": [0.101, 0.103, 0.104, 0.105, 0.107],
+      "exit_codes": [0, 0, 0, 0, 0],
+      "memory_usage_byte": [16777216, 16777216, 17825792, 16777216, 16777216],
+      "parameters": {"mode": "fast"}
+    },
+    {
+      "command": "synth-encode --mode=safe",
+      "mean": 0.212,
+      "stddev": 0.003,
+      "median": 0.212,
+      "user": 0.200,
+      "system": 0.011,
+      "min": 0.208,
+      "max": 0.216,
+      "times": [0.208, 0.211, 0.212, 0.213, 0.216],
+      "exit_codes": [0, 0, 1, 0, 0]
+    }
+  ]
+}

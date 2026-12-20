@@ -1,0 +1,2 @@
+{"build_commit": "f0e1d2c3b4a5", "cpu_info": "Synthetic CPU", "gpu_info": "", "backends": "CPU", "n_prompt": 128, "n_gen": 0, "n_depth": 0, "test_time": "2026-12-20T12:05:00Z", "avg_ts": 95.2, "stddev_ts": 1.1, "avg_ns": 1344537815.0, "stddev_ns": 15500000.0}
+{"build_commit": "f0e1d2c3b4a5", "cpu_info": "Synthetic CPU", "gpu_info": "", "backends": "CPU", "n_prompt": 0, "n_gen": 64, "n_depth": 0, "test_time": "2026-12-20T12:05:10Z", "avg_ts": 14.8, "stddev_ts": 0.2, "avg_ns": 4324324324.0, "stddev_ns": 58400000.0}

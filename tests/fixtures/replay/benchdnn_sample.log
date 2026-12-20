@@ -1,0 +1,6 @@
+# commit=cafebabe5678
+0:PASSED __REPRO: --matmul --engine=cpu --dt=f32:f32:f32 512x512:512x512
+perf,cpu,jit_brgemm,512x512:512x512,min(ms):0.125,avg(ms):0.140,Gops:1917.4,GB/s:22.5
+1:PASSED __REPRO: --reorder --engine=cpu --sdt=f32 --ddt=bf16 32x128x56
+perf,cpu,jit_reorder,32x128x56,min(ms):0.045,avg(ms):0.052,GB/s:140.2
+tests:2 passed:2 skipped:0 mistrusted:0 unimplemented:0 invalid_arguments:0 failed:0 listed:0

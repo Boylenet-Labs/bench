@@ -1,0 +1,5 @@
+# git_sha: deadbeef1234
+driver,engine,impl,desc,status,iters,min_ms,avg_ms,max_ms,gflops,gb_s
+matmul,cpu,onednn_brgemm,1024x1024:1024x1024,PASSED,50,0.42,0.45,0.51,4772.2,23.4
+conv,cpu,onednn_jit_avx512,mb16ic64ih56oc64,PASSED,30,1.10,1.18,1.30,2100.5,48.1
+reorder,cpu,,16x64x56x56,SKIPPED,0,,,,,

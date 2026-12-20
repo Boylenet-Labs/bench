@@ -10,6 +10,9 @@
 - **`boylenet_bench.stats`** — Pure-stdlib deterministic paired statistics engine: `median`, `iqr`, `mad`, seeded paired bootstrap 95% confidence intervals, exact/asymptotic two-sided Wilcoxon signed-rank test (`wilcox` and `pratt` zero handling), Holm–Bonferroni step-down `p_holm` adjuster, and four-state operating-region classifier (`WIN_STAT_AND_PRACTICAL`, `WIN_STAT_MARGINAL`, `INCONCLUSIVE`, `REGRESSION_CONFIRMED`).
 - **`boylenet_bench.opsec`** — Twelve-class OPSEC and publication-hygiene scanner (`private_ipv4`, `partial_lan_octet`, `internal_hostname`, `internal_username`, `local_abs_path`, `mac_address`, `gpu_uuid`, `secret_token`, `banned_hype`, `pending_marker`, `non_noreply_email`, `symlink_check`) with secret redaction in findings and built-in `--self-test` positive and negative controls.
 - **`boylenet_bench.drift`** — Declarative JSON/YAML README-vs-Receipt drift checker verifying headline claims match raw strict-JSON receipts within explicit tolerances and unit conversions, with a built-in mutation self-test proving drifted numbers, decimal slips, and missing claims fail.
+- **`boylenet_bench.replay`** — Replay v0.1 git-commit regression tracking (`compare_receipts` with paired Wilcoxon / unpaired Mann–Whitney U, deterministic bootstrap 95% CIs, Holm–Bonferroni correction, 4-state `OperatingRegion` verdicts, Markdown diff tables, exit code `2` only on `REGRESSION_CONFIRMED`), safe dry-run isolated-worktree `bisect-plan` / `run_bisect`, and fail-closed `ThermalGateConfig` purity gating (`max_start_temp_c`, `require_pstate="P8"`, `require_zero_sw_thermal_slowdown=True`).
+- **`boylenet_bench.adapters`** — Zero-invention leaf benchmark adapters converting `llama-bench` (JSON/JSONL), `oneDNN benchdnn` (CSV/keyed perf log), `hyperfine` (JSON), and `pytest-benchmark` (JSON, omitting `machine_info.node`) into validated strict-JSON receipts with explicit `UNAVAILABLE` disclosures.
+- **`boylenet_bench.exporters`** — Bencher Metric Format (BMF) JSON exporter (`export_bmf`, `validate_bmf`) preserving exact bounds invariants without fabricating intervals for single-sample runs.
 - **`boylenet_bench.cli`** — Unified `boylenet-bench` command-line entrypoint.
 
 ## Installation
@@ -36,6 +39,15 @@ boylenet-bench drift-check examples/sample_claims.json
 
 # 4. Run deterministic paired statistical comparison (single pair or Holm-adjusted batch)
 boylenet-bench stats-compare pair_input.json --lower-is-better --min-rel-effect 0.05 --seed 0
+
+# 5. Replay v0.1: adapt leaf outputs, compare commits, check thermals, plan bisect, export BMF
+boylenet-bench replay adapt --adapter llama-bench --input bench.json --out receipt.json
+boylenet-bench replay compare --baseline base.json --candidate cand.json --practical-pct 3.0 \
+  --json-out diff.json --md-out diff.md
+boylenet-bench replay check-thermal telemetry.json --max-start-temp-c 55.0 --require-pstate P8
+boylenet-bench replay bisect-plan --repo . --good <good_ref> --bad <bad_ref> \
+  --bench-cmd "python3 bench.py" --dry-run
+boylenet-bench replay export-bmf receipt.json --out bmf.json
 ```
 
 Add `--json` to any subcommand for strict RFC 8259 machine-readable output.

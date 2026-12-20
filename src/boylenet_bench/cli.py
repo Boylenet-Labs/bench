@@ -3,20 +3,34 @@
 from __future__ import annotations
 
 import argparse
+import shlex
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from boylenet_bench import __version__
+from boylenet_bench.adapters import ADAPTER_NAMES, adapt_file
 from boylenet_bench.drift import DriftConfigError, check_drift, run_drift_self_test
+from boylenet_bench.exporters import export_bmf_file
 from boylenet_bench.opsec import OpsecConfig, run_self_test, scan_paths
 from boylenet_bench.receipts import (
     ReceiptValidationError,
     StrictJsonError,
+    dump_json_strict,
     dumps_json_strict,
     load_json_strict,
     validate_receipt_file,
+)
+from boylenet_bench.replay import (
+    BisectPlanConfig,
+    ThermalGateConfig,
+    compare_receipts,
+    evaluate_thermal_telemetry_file,
+    load_receipt_series,
+    plan_bisect,
+    render_replay_markdown,
+    save_replay_outputs,
 )
 from boylenet_bench.stats import PracticalThreshold, compare_batch, compare_paired
 
@@ -292,6 +306,205 @@ def _cmd_stats_compare(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_metric_directions(raw_items: Sequence[str] | None) -> dict[str, bool]:
+    out: dict[str, bool] = {}
+    if not raw_items:
+        return out
+    for item in raw_items:
+        if "=" not in item:
+            raise ValueError(
+                f"Invalid --metric-direction {item!r}; expected 'metric=lower' or 'metric=higher'"
+            )
+        name, raw_dir = item.rsplit("=", 1)
+        metric_key = name.strip()
+        dir_val = raw_dir.strip().lower()
+        if not metric_key:
+            raise ValueError(f"Empty metric name in --metric-direction {item!r}")
+        if dir_val == "higher":
+            out[metric_key] = True
+        elif dir_val == "lower":
+            out[metric_key] = False
+        else:
+            raise ValueError(
+                f"Invalid direction {raw_dir!r} in --metric-direction {item!r}; "
+                "expected 'higher' or 'lower'"
+            )
+    return out
+
+
+def _cmd_replay_compare(args: argparse.Namespace) -> int:
+    try:
+        base_envs = load_receipt_series(args.baseline, allow_throttled_ok=args.allow_throttled_ok)
+        cand_envs = load_receipt_series(args.candidate, allow_throttled_ok=args.allow_throttled_ok)
+        default_hib: bool | None = None
+        if args.higher_is_better:
+            default_hib = True
+        elif args.lower_is_better:
+            default_hib = False
+        metric_dirs = _parse_metric_directions(args.metric_direction)
+        report = compare_receipts(
+            base_envs,
+            cand_envs,
+            practical_pct=args.practical_pct,
+            alpha=args.alpha,
+            ci_level=args.ci_level,
+            n_resamples=args.n_resamples,
+            seed=args.seed,
+            pairing=args.pairing,
+            default_higher_is_better=default_hib,
+            metric_directions=metric_dirs,
+            min_abs_effect=args.min_abs_effect,
+            ci_excludes_zero=not args.allow_ci_cross_zero,
+        )
+        save_replay_outputs(report, json_out=args.json_out, md_out=args.md_out)
+    except (StrictJsonError, ReceiptValidationError, ValueError, TypeError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(dumps_json_strict(report.to_dict()))
+    else:
+        print(render_replay_markdown(report), end="")
+    return report.exit_code
+
+
+def _cmd_replay_bisect_plan(args: argparse.Namespace) -> int:
+    try:
+        cmd_argv = tuple(shlex.split(args.bench_cmd))
+        if not cmd_argv:
+            raise ValueError("--bench-cmd must contain at least one executable token")
+        repo_path = Path(args.repo)
+        wt_root = (
+            Path(args.worktree_root)
+            if args.worktree_root
+            else repo_path.resolve().parent / f"{repo_path.resolve().name}-bisect-worktrees"
+        )
+        thermal_cfg = ThermalGateConfig(
+            max_start_temp_c=args.max_start_temp_c,
+            require_pstate=None if args.allow_any_pstate else args.require_pstate,
+            require_zero_sw_thermal_slowdown=not args.allow_sw_thermal_slowdown,
+        )
+        cfg = BisectPlanConfig(
+            repo_path=repo_path,
+            good_ref=args.good,
+            bad_ref=args.bad,
+            bench_command=cmd_argv,
+            worktree_root=wt_root,
+            baseline_receipt=Path(args.baseline_receipt) if args.baseline_receipt else None,
+            practical_pct=args.practical_pct,
+            thermal_gate=thermal_cfg,
+            max_steps=args.max_steps,
+            dry_run=True,
+        )
+        commits = (
+            [tok.strip() for tok in args.commits.split(",") if tok.strip()]
+            if args.commits
+            else None
+        )
+        plan = plan_bisect(cfg, commits=commits)
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(dumps_json_strict(plan.to_dict()))
+    else:
+        print(
+            f"Replay bisect-plan (dry_run={plan.dry_run}): "
+            f"{len(plan.commits)} commit(s), est_steps={plan.estimated_steps}, "
+            f"first_midpoint={plan.first_midpoint_commit or 'NONE'}"
+        )
+        for step in plan.planned_steps:
+            print(f"  step {step.step_index}: {step.commit} -> {step.worktree_path}")
+            print(f"    add: {' '.join(step.worktree_add_cmd)}")
+            print(f"    run: {' '.join(step.bench_cmd)}")
+            if step.compare_cmd:
+                print(f"    cmp: {' '.join(step.compare_cmd)}")
+        print(f"Note: {plan.cleanup_note}")
+    return 0
+
+
+def _cmd_replay_check_thermal(args: argparse.Namespace) -> int:
+    try:
+        cfg = ThermalGateConfig(
+            max_start_temp_c=args.max_start_temp_c,
+            max_peak_temp_c=args.max_peak_temp_c,
+            require_pstate=None if args.allow_any_pstate else args.require_pstate,
+            require_zero_sw_thermal_slowdown=not args.allow_sw_thermal_slowdown,
+            allow_missing_pstate=args.allow_missing_pstate,
+            allow_missing_slowdown=args.allow_missing_slowdown,
+        )
+        verdict = evaluate_thermal_telemetry_file(args.telemetry_json, cfg)
+    except (StrictJsonError, ReceiptValidationError, ValueError, TypeError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(dumps_json_strict(verdict.to_dict()))
+    else:
+        status = "PASS" if verdict.passed else "REJECT"
+        reason_txt = "; ".join(verdict.reasons) if verdict.reasons else "all checks clean"
+        skip_txt = (
+            None
+            if verdict.recommended_skipped_reason is None
+            else verdict.recommended_skipped_reason.value
+        )
+        print(
+            f"Thermal gate: {status} "
+            f"(status={verdict.recommended_status.value}, skipped_reason={skip_txt}): "
+            f"{reason_txt}"
+        )
+    return 0 if verdict.passed else 2
+
+
+def _cmd_replay_adapt(args: argparse.Namespace) -> int:
+    try:
+        receipt = adapt_file(
+            args.adapter,
+            args.input,
+            run_id=args.run_id,
+            variant=args.variant,
+            git_sha=args.git_sha,
+            repo=args.repo,
+            created_utc=args.created_utc,
+        )
+        if args.out:
+            dump_json_strict(receipt.to_dict(), args.out)
+    except (StrictJsonError, ReceiptValidationError, ValueError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json or not args.out:
+        print(dumps_json_strict(receipt.to_dict()))
+    else:
+        print(
+            f"OK   adapted {args.adapter} -> {args.out} "
+            f"(run_id={receipt.run_id}, trials={len(receipt.trials)}, git_sha={receipt.git_sha})"
+        )
+    return 0
+
+
+def _cmd_replay_export_bmf(args: argparse.Namespace) -> int:
+    try:
+        bmf = export_bmf_file(
+            args.receipt_json,
+            out_path=args.out,
+            variant=args.variant,
+            bounds=args.bounds,
+            ci_level=args.ci_level,
+            n_resamples=args.n_resamples,
+            seed=args.seed,
+            allow_throttled_ok=args.allow_throttled_ok,
+        )
+    except (StrictJsonError, ReceiptValidationError, ValueError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if not args.out:
+        print(dumps_json_strict(bmf))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="boylenet-bench",
@@ -405,6 +618,180 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_stats.add_argument("--json", action="store_true", help="Emit strict JSON output.")
     p_stats.set_defaults(func=_cmd_stats_compare)
+
+    p_replay = sub.add_parser(
+        "replay",
+        help="Replay v0.1: commit regression tracking, bisect planning, adapters, and BMF export.",
+    )
+    replay_sub = p_replay.add_subparsers(dest="replay_command", required=True)
+
+    p_rcmp = replay_sub.add_parser(
+        "compare",
+        help="Compare baseline vs candidate receipt series (exit 2 only on REGRESSION_CONFIRMED).",
+    )
+    p_rcmp.add_argument(
+        "--baseline", required=True, help="Baseline receipt JSON (object or array)."
+    )
+    p_rcmp.add_argument(
+        "--candidate", required=True, help="Candidate receipt JSON (object or array)."
+    )
+    p_rcmp.add_argument(
+        "--practical-pct",
+        type=float,
+        default=3.0,
+        help="Minimum practical relative gain percentage (default: 3.0).",
+    )
+    p_rcmp.add_argument(
+        "--min-abs-effect", type=float, default=0.0, help="Minimum practical absolute gain."
+    )
+    p_rcmp.add_argument(
+        "--alpha", type=float, default=0.05, help="Significance level (default: 0.05)."
+    )
+    p_rcmp.add_argument(
+        "--ci-level", type=float, default=0.95, help="Bootstrap CI level (default: 0.95)."
+    )
+    p_rcmp.add_argument(
+        "--n-resamples", type=int, default=10_000, help="Bootstrap resample count (default: 10000)."
+    )
+    p_rcmp.add_argument("--seed", type=int, default=0, help="Deterministic RNG seed (default: 0).")
+    p_rcmp.add_argument(
+        "--pairing",
+        choices=("auto", "paired", "unpaired"),
+        default="auto",
+        help="Sample pairing strategy (default: auto).",
+    )
+    rcmp_dir = p_rcmp.add_mutually_exclusive_group()
+    rcmp_dir.add_argument(
+        "--higher-is-better",
+        action="store_true",
+        help="Override default heuristic to treat all metrics as higher-is-better.",
+    )
+    rcmp_dir.add_argument(
+        "--lower-is-better",
+        action="store_true",
+        help="Override default heuristic to treat all metrics as lower-is-better.",
+    )
+    p_rcmp.add_argument(
+        "--metric-direction",
+        action="append",
+        help="Per-metric override: metric=lower|higher (or workload:metric=lower|higher).",
+    )
+    p_rcmp.add_argument(
+        "--allow-ci-cross-zero",
+        action="store_true",
+        help="Do not require bootstrap CI to exclude zero.",
+    )
+    p_rcmp.add_argument(
+        "--allow-throttled-ok",
+        action="store_true",
+        help="Allow status='ok' trials even when NVML throttling is recorded.",
+    )
+    p_rcmp.add_argument("--json-out", help="Write strict RFC 8259 JSON report to path.")
+    p_rcmp.add_argument("--md-out", help="Write Markdown diff table report to path.")
+    p_rcmp.add_argument("--json", action="store_true", help="Print strict JSON report to stdout.")
+    p_rcmp.set_defaults(func=_cmd_replay_compare)
+
+    p_bisect = replay_sub.add_parser(
+        "bisect-plan",
+        help="Generate a safe dry-run isolated-worktree git bisect plan.",
+    )
+    p_bisect.add_argument("--repo", required=True, help="Path to git repository.")
+    p_bisect.add_argument("--good", required=True, help="Known good git ref.")
+    p_bisect.add_argument("--bad", required=True, help="Known bad git ref.")
+    p_bisect.add_argument(
+        "--bench-cmd",
+        required=True,
+        help="Benchmark command string (split safely without a shell).",
+    )
+    p_bisect.add_argument(
+        "--worktree-root",
+        help="Parent directory for isolated detached worktrees (must be outside --repo).",
+    )
+    p_bisect.add_argument("--baseline-receipt", help="Optional baseline receipt JSON for compare.")
+    p_bisect.add_argument(
+        "--practical-pct",
+        type=float,
+        default=3.0,
+        help="Practical threshold percentage for planned compare commands (default: 3.0).",
+    )
+    p_bisect.add_argument(
+        "--max-steps", type=int, default=16, help="Maximum bisect steps (default: 16)."
+    )
+    p_bisect.add_argument(
+        "--commits",
+        help="Optional comma-separated commit list for offline planning without invoking git.",
+    )
+    p_bisect.add_argument(
+        "--max-start-temp-c", type=float, default=55.0, help="Thermal gate max start temp (C)."
+    )
+    p_bisect.add_argument(
+        "--require-pstate", default="P8", help="Required idle P-state (default: P8)."
+    )
+    p_bisect.add_argument(
+        "--allow-any-pstate", action="store_true", help="Disable P-state check in plan config."
+    )
+    p_bisect.add_argument(
+        "--allow-sw-thermal-slowdown",
+        action="store_true",
+        help="Disable sw_thermal_slowdown rejection in plan config.",
+    )
+    p_bisect.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=True,
+        help="Dry-run mode (always read-only; default).",
+    )
+    p_bisect.add_argument("--json", action="store_true", help="Emit strict JSON output.")
+    p_bisect.set_defaults(func=_cmd_replay_bisect_plan)
+
+    p_therm = replay_sub.add_parser(
+        "check-thermal",
+        help="Validate pre/post thermal telemetry JSON against ThermalGateConfig.",
+    )
+    p_therm.add_argument("telemetry_json", help="Telemetry JSON with pre_sample/post_samples.")
+    p_therm.add_argument("--max-start-temp-c", type=float, default=55.0)
+    p_therm.add_argument("--max-peak-temp-c", type=float, default=None)
+    p_therm.add_argument("--require-pstate", default="P8")
+    p_therm.add_argument("--allow-any-pstate", action="store_true")
+    p_therm.add_argument("--allow-sw-thermal-slowdown", action="store_true")
+    p_therm.add_argument("--allow-missing-pstate", action="store_true")
+    p_therm.add_argument("--allow-missing-slowdown", action="store_true")
+    p_therm.add_argument("--json", action="store_true", help="Emit strict JSON output.")
+    p_therm.set_defaults(func=_cmd_replay_check_thermal)
+
+    p_adapt = replay_sub.add_parser(
+        "adapt",
+        help="Convert leaf benchmark tool output into a validated strict JSON receipt.",
+    )
+    p_adapt.add_argument("--adapter", choices=ADAPTER_NAMES, required=True)
+    p_adapt.add_argument("--input", required=True, help="Input file path from leaf benchmark.")
+    p_adapt.add_argument("--out", help="Output receipt JSON file path (stdout if omitted).")
+    p_adapt.add_argument("--run-id", help="Override receipt run_id.")
+    p_adapt.add_argument("--variant", default="default", help="Variant label (default: default).")
+    p_adapt.add_argument("--git-sha", help="Override git commit SHA when absent in source.")
+    p_adapt.add_argument("--repo", help="Optional repository identifier.")
+    p_adapt.add_argument("--created-utc", help="Optional explicit ISO-8601 UTC timestamp.")
+    p_adapt.add_argument("--json", action="store_true", help="Emit strict JSON receipt to stdout.")
+    p_adapt.set_defaults(func=_cmd_replay_adapt)
+
+    p_bmf = replay_sub.add_parser(
+        "export-bmf",
+        help="Export a validated receipt JSON file to Bencher Metric Format (BMF) JSON.",
+    )
+    p_bmf.add_argument("receipt_json", help="Input boylenet-bench receipt JSON file.")
+    p_bmf.add_argument("--variant", help="Filter OK trials to a single variant.")
+    p_bmf.add_argument(
+        "--bounds",
+        choices=("ci", "minmax", "iqr"),
+        default="ci",
+        help="Lower/upper bound computation for n>=2 (default: ci).",
+    )
+    p_bmf.add_argument("--ci-level", type=float, default=0.95)
+    p_bmf.add_argument("--n-resamples", type=int, default=2000)
+    p_bmf.add_argument("--seed", type=int, default=0)
+    p_bmf.add_argument("--allow-throttled-ok", action="store_true")
+    p_bmf.add_argument("--out", help="Write strict RFC 8259 BMF JSON to path.")
+    p_bmf.set_defaults(func=_cmd_replay_export_bmf)
 
     return parser
 
