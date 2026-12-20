@@ -1,0 +1,39 @@
+{
+  "claims": [
+    {
+      "abs_tol": 0.005,
+      "description": "Headline median speedup",
+      "id": "speedup_median",
+      "metric_path": "summary_metrics.speedup_median",
+      "pattern": "Median speedup:\\s*\\*\\*([0-9]+(?:\\.[0-9]+)?)x\\*\\*",
+      "receipt": "sample_receipt.json"
+    },
+    {
+      "abs_tol": 0.01,
+      "description": "Device VRAM converted with exact binary factor (MiB / 1024)",
+      "id": "device_vram_gib",
+      "metric_path": "hardware.vram_total_mib",
+      "pattern": "Device VRAM:\\s*\\*\\*([0-9]+(?:\\.[0-9]+)?) GiB\\*\\*",
+      "receipt": "sample_receipt.json",
+      "unit_conversion": "mib_to_gib"
+    },
+    {
+      "abs_tol": 0.1,
+      "description": "Candidate NVML energy",
+      "id": "energy_j_median",
+      "metric_path": "summary_metrics.energy_j_median",
+      "pattern": "Candidate energy \\(NVML\\):\\s*\\*\\*([0-9]+(?:\\.[0-9]+)?) J\\*\\*",
+      "receipt": "sample_receipt.json"
+    },
+    {
+      "abs_tol": 0.1,
+      "description": "Baseline trial throughput",
+      "id": "baseline_throughput",
+      "metric_path": "trials[0].metrics.throughput_tok_s",
+      "pattern": "Baseline throughput:\\s*\\*\\*([0-9]+(?:\\.[0-9]+)?) tok/s\\*\\*",
+      "receipt": "sample_receipt.json"
+    }
+  ],
+  "readme": "sample_readme.md",
+  "schema_version": "boylenet-bench-claims/v1"
+}

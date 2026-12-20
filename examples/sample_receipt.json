@@ -1,0 +1,126 @@
+{
+  "created_utc": "2026-12-20T00:00:00Z",
+  "git_sha": "0000000000000000000000000000000000000000",
+  "hardware": {
+    "cpu_model": "Synthetic Reference CPU",
+    "cuda_or_rocm_version": "12.4",
+    "device_count": 1,
+    "device_model": "Synthetic Reference GPU",
+    "device_vendor": "nvidia",
+    "driver_version": "550.00",
+    "notes": "Synthetic fixture for CI validation only; not measured hardware output.",
+    "os_kernel": "Linux 6.x",
+    "power_limit_watts": 300.0,
+    "system_ram_mib": 65536.0,
+    "vram_total_mib": 24576.0
+  },
+  "metadata": {
+    "synthetic": true
+  },
+  "repo": "boylenet-bench",
+  "run_id": "synthetic-example-001",
+  "schema_version": "boylenet-bench/v1",
+  "summary_metrics": {
+    "energy_j_median": 84.5,
+    "speedup_median": 1.42
+  },
+  "trials": [
+    {
+      "duration_s": 2.1,
+      "metrics": {
+        "throughput_tok_s": 100.0
+      },
+      "notes": "Synthetic baseline trial",
+      "nvml_thermal": {
+        "end_temp_c": 61.0,
+        "energy_j": 120.0,
+        "mean_temp_c": 58.5,
+        "peak_temp_c": 64.0,
+        "power_draw_mean_w": 57.1,
+        "power_draw_peak_w": 72.0,
+        "sample_count": 21,
+        "sampling_interval_ms": 100.0,
+        "start_temp_c": 45.0,
+        "throttle_events": 0,
+        "throttle_reasons": []
+      },
+      "peak_vram_mib": 12288.0,
+      "rapl_power": {
+        "domains_measured": [
+          "package-0"
+        ],
+        "duration_s": 2.1,
+        "energy_j": 96.4,
+        "includes_wall_overhead": false,
+        "mean_power_w": 45.9,
+        "meter_source": "rapl_pkg",
+        "notes": "CPU package domain only; excludes PSU and chassis wall losses.",
+        "peak_power_w": 58.0,
+        "wraparound_count": 0
+      },
+      "seed": 0,
+      "skipped_reason": null,
+      "status": "ok",
+      "timestamp_utc": "2026-12-20T00:00:01Z",
+      "trial_id": "trial-base-0",
+      "variant": "baseline",
+      "workload": "synthetic-decode"
+    },
+    {
+      "duration_s": 1.48,
+      "metrics": {
+        "throughput_tok_s": 142.0
+      },
+      "notes": "Synthetic candidate trial",
+      "nvml_thermal": {
+        "end_temp_c": 62.0,
+        "energy_j": 84.5,
+        "mean_temp_c": 59.0,
+        "peak_temp_c": 65.0,
+        "power_draw_mean_w": 57.1,
+        "power_draw_peak_w": 73.0,
+        "sample_count": 15,
+        "sampling_interval_ms": 100.0,
+        "start_temp_c": 46.0,
+        "throttle_events": 0,
+        "throttle_reasons": []
+      },
+      "peak_vram_mib": 12288.0,
+      "rapl_power": {
+        "domains_measured": [
+          "package-0"
+        ],
+        "duration_s": 1.48,
+        "energy_j": 68.1,
+        "includes_wall_overhead": false,
+        "mean_power_w": 46.0,
+        "meter_source": "rapl_pkg",
+        "notes": "CPU package domain only; excludes PSU and chassis wall losses.",
+        "peak_power_w": 59.0,
+        "wraparound_count": 0
+      },
+      "seed": 0,
+      "skipped_reason": null,
+      "status": "ok",
+      "timestamp_utc": "2026-12-20T00:00:04Z",
+      "trial_id": "trial-cand-0",
+      "variant": "candidate",
+      "workload": "synthetic-decode"
+    },
+    {
+      "duration_s": null,
+      "metrics": {},
+      "notes": "Example explicit skipped record when VRAM budget is exceeded.",
+      "nvml_thermal": null,
+      "peak_vram_mib": null,
+      "rapl_power": null,
+      "seed": 1,
+      "skipped_reason": "SKIPPED_VRAM_SPILL",
+      "status": "skipped",
+      "timestamp_utc": "2026-12-20T00:00:07Z",
+      "trial_id": "trial-oom-skip",
+      "variant": "candidate",
+      "workload": "synthetic-large-batch"
+    }
+  ]
+}

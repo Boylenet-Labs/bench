@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package and dev dependencies
+        run: python -m pip install --upgrade pip && python -m pip install -e ".[dev]"
+
+      - name: Lint with ruff
+        run: ruff check src tests
+
+      - name: Check formatting with ruff
+        run: ruff format --check src tests
+
+      - name: Type-check with mypy
+        run: mypy
+
+      - name: Run tests
+        run: pytest -v
+
+      - name: OPSEC detector self-test
+        run: boylenet-bench opsec-check --self-test
+
+      - name: OPSEC hygiene scan
+        run: boylenet-bench opsec-check .
+
+      - name: Drift checker mutation self-test
+        run: boylenet-bench drift-check --self-test
+
+      - name: Validate example receipt
+        run: boylenet-bench validate-receipts examples/sample_receipt.json
+
+      - name: Check example README-vs-Receipt drift
+        run: boylenet-bench drift-check examples/sample_claims.json
