@@ -71,15 +71,16 @@ def _load_yaml_strict(path: Path) -> Any:
         deep: bool = False,
     ) -> dict[Any, Any]:
         mapping: dict[Any, Any] = {}
+        loader_any: Any = loader
         for key_node, value_node in node.value:
-            key = loader.construct_object(key_node, deep=deep)  # type: ignore[no-untyped-call]
+            key = loader_any.construct_object(key_node, deep=deep)
             if not isinstance(key, str):
                 raise DriftConfigError(
                     f"{path}: YAML mapping keys must be strings, got {type(key).__name__}"
                 )
             if key in mapping:
                 raise DriftConfigError(f"{path}: Duplicate YAML mapping key: {key!r}")
-            mapping[key] = loader.construct_object(value_node, deep=deep)  # type: ignore[no-untyped-call]
+            mapping[key] = loader_any.construct_object(value_node, deep=deep)
         return mapping
 
     _UniqueKeySafeLoader.add_constructor(
