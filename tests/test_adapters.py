@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,7 @@ from boylenet_bench.adapters import (
     parse_pytest_benchmark_file,
 )
 from boylenet_bench.receipts import (
+    ReceiptEnvelope,
     ReceiptValidationError,
     SkippedReason,
     StrictJsonError,
@@ -345,3 +347,77 @@ def test_adapt_file_dispatch_all_four() -> None:
         r3.metadata["source_adapter"],
         r4.metadata["source_adapter"],
     ] == ["llama-bench", "benchdnn", "hyperfine", "pytest-benchmark"]
+
+
+def _hyperfine_summary(stats: str) -> str:
+    return '{"results": [{"command": "synth-tool", ' + stats + "}]}"
+
+
+def _pytest_benchmark_summary(stats: str) -> str:
+    return '{"benchmarks": [{"name": "test_min", "stats": {' + stats + "}}]}"
+
+
+SUMMARY_ADAPTERS = [
+    pytest.param(parse_hyperfine, _hyperfine_summary, id="hyperfine"),
+    pytest.param(parse_pytest_benchmark, _pytest_benchmark_summary, id="pytest-benchmark"),
+]
+
+
+@pytest.mark.parametrize(("parse", "payload"), SUMMARY_ADAPTERS)
+@pytest.mark.parametrize(
+    ("stats", "bad_field"),
+    [
+        ('"median": -1.5', "median"),
+        ('"mean": -1.5', "mean"),
+        ('"median": null, "mean": -1.5', "mean"),
+        ('"median": -1e-9', "median"),
+        ('"median": -1.5, "mean": 1.0', "median"),
+        ('"median": 1.0, "mean": -1.5', "mean"),
+    ],
+)
+def test_summary_fallback_rejects_negative_durations(
+    parse: Callable[[str], ReceiptEnvelope],
+    payload: Callable[[str], str],
+    stats: str,
+    bad_field: str,
+) -> None:
+    with pytest.raises(ReceiptValidationError, match=rf"\.{bad_field} must be .*non-negative"):
+        parse(payload(stats))
+
+
+@pytest.mark.parametrize(("parse", "payload"), SUMMARY_ADAPTERS)
+@pytest.mark.parametrize(
+    ("stats", "expected_s"),
+    [
+        ('"median": 0.0', 0.0),
+        ('"mean": 0.0', 0.0),
+        ('"median": 0', 0.0),
+        ('"median": 1.5', 1.5),
+        ('"mean": 1.5', 1.5),
+        ('"median": 0.0, "mean": 2.0', 0.0),
+    ],
+)
+def test_summary_fallback_accepts_zero_and_positive_durations(
+    parse: Callable[[str], ReceiptEnvelope],
+    payload: Callable[[str], str],
+    stats: str,
+    expected_s: float,
+) -> None:
+    trial = parse(payload(stats)).trials[0]
+    assert trial.status is TrialStatus.OK
+    assert trial.duration_s == expected_s
+    assert trial.metrics["time_s"] == expected_s
+
+
+@pytest.mark.parametrize(("parse", "payload"), SUMMARY_ADAPTERS)
+@pytest.mark.parametrize("field", ["median", "mean"])
+@pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity", "1e999", "-1e999"])
+def test_summary_fallback_rejects_non_finite_durations(
+    parse: Callable[[str], ReceiptEnvelope],
+    payload: Callable[[str], str],
+    field: str,
+    token: str,
+) -> None:
+    # Non-finite values are refused by the strict JSON loader, before adapter checks.
+    with pytest.raises(StrictJsonError):
+        parse(payload(f'"{field}": {token}'))
