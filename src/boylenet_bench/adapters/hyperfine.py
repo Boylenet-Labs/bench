@@ -176,6 +176,11 @@ def parse_hyperfine(
         else:
             mean_val = _opt_float(entry.get("mean"), f"results[{idx}].mean")
             median_val = _opt_float(entry.get("median"), f"results[{idx}].median")
+            for stat_name, stat_val in (("median", median_val), ("mean", mean_val)):
+                if stat_val is not None and stat_val < 0.0:
+                    raise ReceiptValidationError(
+                        f"hyperfine results[{idx}].{stat_name} must be a non-negative number"
+                    )
             fallback = median_val if median_val is not None else mean_val
             if fallback is None:
                 raise ReceiptValidationError(
@@ -196,7 +201,7 @@ def parse_hyperfine(
                         if (nonzero_exits > 0 or null_exits > 0)
                         else None
                     ),
-                    duration_s=fallback if fallback >= 0.0 else None,
+                    duration_s=fallback,
                     metrics={"time_s": fallback},
                     notes="Summary record only; raw 'times' array unavailable."
                     + (f"; nonzero_exit_count={nonzero_exits}" if nonzero_exits > 0 else "")

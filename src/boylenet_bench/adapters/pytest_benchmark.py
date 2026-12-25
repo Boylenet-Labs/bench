@@ -155,6 +155,11 @@ def parse_pytest_benchmark(
         else:
             med_val = _opt_float(stats.get("median"), f"benchmarks[{idx}].stats.median")
             mean_val = _opt_float(stats.get("mean"), f"benchmarks[{idx}].stats.mean")
+            for stat_name, stat_val in (("median", med_val), ("mean", mean_val)):
+                if stat_val is not None and stat_val < 0.0:
+                    raise ReceiptValidationError(
+                        f"pytest-benchmark benchmarks[{idx}].stats.{stat_name} must be non-negative"
+                    )
             fallback = med_val if med_val is not None else mean_val
             if fallback is None:
                 raise ReceiptValidationError(
@@ -170,7 +175,7 @@ def parse_pytest_benchmark(
                     variant=variant,
                     workload=workload,
                     status=TrialStatus.OK,
-                    duration_s=fallback if fallback >= 0.0 else None,
+                    duration_s=fallback,
                     metrics=fallback_metrics,
                     notes="Summary record only; raw stats.data array unavailable.",
                 )
