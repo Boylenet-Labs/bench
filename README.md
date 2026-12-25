@@ -8,6 +8,7 @@
 
 - **`boylenet_bench.receipts`** — Strict RFC 8259 JSON loader and atomic writer (`allow_nan=False`, duplicate-key rejection via `object_pairs_hook`), typed receipt envelope schemas (`HardwareMetadata`, `NvmlThermalSummary`, `RaplPowerSummary`, `BenchmarkTrial`, `ReceiptEnvelope`), canonical `SkippedReason` enum (`SKIPPED_VRAM_SPILL`, `SKIPPED_THERMAL`, `REJECTED_THERMAL_THROTTLE`, `BLOCKED_TOPOLOGY_AND_STUB`), explicit separation of RAPL `pkg`/`psys` domains from external wall meters, and exact binary unit conversion (`mib_to_gib(mib) = mib / 1024.0`) with decimal-slip detection.
 - **`boylenet_bench.stats`** — Pure-stdlib deterministic paired statistics engine: `median`, `iqr`, `mad`, seeded paired bootstrap 95% confidence intervals, exact/asymptotic two-sided Wilcoxon signed-rank test (`wilcox` and `pratt` zero handling), Holm–Bonferroni step-down `p_holm` adjuster, and four-state operating-region classifier (`WIN_STAT_AND_PRACTICAL`, `WIN_STAT_MARGINAL`, `INCONCLUSIVE`, `REGRESSION_CONFIRMED`).
+- **`boylenet_bench.llm_eval`** — Pure-stdlib statistical evaluation and byte-iso regression gate for LLM quantization, KV-cache, and passkey-retrieval experiments: Wilson score binomial intervals (`wilson_ci`), overflow-safe log-space exact two-sided McNemar test (`mcnemar_exact`), deterministic paired bootstrap (`paired_bootstrap_ci`, re-exported at top level as `llm_paired_bootstrap_ci` to preserve `boylenet_bench.stats.paired_bootstrap_ci`), and combined byte-budget parity evaluation (`evaluate_byte_iso_arms`, `evaluate_llm_eval_file`).
 - **`boylenet_bench.opsec`** — Thirteen-class OPSEC and publication-hygiene scanner (`private_ipv4`, `partial_lan_octet`, `internal_hostname`, `internal_username`, `local_abs_path`, `mac_address`, `enx_mac`, `gpu_uuid`, `secret_token`, `banned_hype`, `pending_marker`, `non_noreply_email`, `symlink_check`) with secret redaction in findings and built-in `--self-test` positive and negative controls.
 - **`boylenet_bench.drift`** — Declarative JSON/YAML README-vs-Receipt drift checker verifying headline claims match raw strict-JSON receipts within explicit tolerances and unit conversions, with a built-in mutation self-test proving drifted numbers, decimal slips, and missing claims fail.
 - **`boylenet_bench.replay`** — Replay v0.1 git-commit regression tracking (`compare_receipts` with paired Wilcoxon / unpaired Mann–Whitney U, deterministic bootstrap 95% CIs, Holm–Bonferroni correction, 4-state `OperatingRegion` verdicts, Markdown diff tables, exit code `2` only on `REGRESSION_CONFIRMED`), safe dry-run isolated-worktree `bisect-plan` / `run_bisect`, and fail-closed `ThermalGateConfig` purity gating (`max_start_temp_c`, `require_pstate="P8"`, `require_zero_sw_thermal_slowdown=True`).
@@ -40,7 +41,11 @@ boylenet-bench drift-check examples/sample_claims.json
 # 4. Run deterministic paired statistical comparison (single pair or Holm-adjusted batch)
 boylenet-bench stats-compare pair_input.json --lower-is-better --min-rel-effect 0.05 --seed 0
 
-# 5. Replay v0.1: adapt leaf outputs, compare commits, check thermals, plan bisect, export BMF
+# 5. Evaluate two LLM arms at a matched byte-per-entry budget (Wilson + McNemar + bootstrap)
+boylenet-bench llm-eval examples/sample_llm_eval.json
+boylenet-bench llm-eval examples/sample_llm_eval.json --json
+
+# 6. Replay v0.1: adapt leaf outputs, compare commits, check thermals, plan bisect, export BMF
 boylenet-bench replay adapt --adapter llama-bench --input bench.json --out receipt.json
 boylenet-bench replay compare --baseline base.json --candidate cand.json --practical-pct 3.0 \
   --json-out diff.json --md-out diff.md

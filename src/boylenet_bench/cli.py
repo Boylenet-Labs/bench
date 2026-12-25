@@ -13,6 +13,7 @@ from boylenet_bench import __version__
 from boylenet_bench.adapters import ADAPTER_NAMES, adapt_file
 from boylenet_bench.drift import DriftConfigError, check_drift, run_drift_self_test
 from boylenet_bench.exporters import export_bmf_file
+from boylenet_bench.llm_eval import evaluate_llm_eval_file
 from boylenet_bench.opsec import OpsecConfig, run_self_test, scan_paths
 from boylenet_bench.receipts import (
     ReceiptValidationError,
@@ -317,6 +318,62 @@ def _cmd_stats_compare(args: argparse.Namespace) -> int:
                 f"p={item.wilcoxon.p_value:.4g} ({item.wilcoxon.method}) p_holm={p_holm_txt}"
             )
     return 0
+
+
+def _cmd_llm_eval(args: argparse.Namespace) -> int:
+    lower_is_better: bool | None = None
+    if args.lower_is_better:
+        lower_is_better = True
+    elif args.higher_is_better:
+        lower_is_better = False
+
+    try:
+        report = evaluate_llm_eval_file(
+            args.input_json,
+            byte_tolerance=args.byte_tolerance,
+            confidence=args.confidence,
+            n_resamples=args.n_resamples,
+            seed=args.seed,
+            lower_is_better=lower_is_better,
+        )
+    except (StrictJsonError, ValueError, TypeError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(dumps_json_strict(report.to_dict()))
+    else:
+        loss = report.loss_comparison
+        ci_pct = round(loss.confidence * 100)
+        iso_label = "VERIFIED" if report.byte_iso_verified else "FAILED"
+        print(
+            f"LLM byte-iso eval: {report.arm_a_name} vs {report.arm_b_name} "
+            f"({report.bytes_per_entry_a:.4g} vs {report.bytes_per_entry_b:.4g} B/entry, "
+            f"delta={report.byte_delta:.4g}, tol={report.byte_tolerance:.4g}, "
+            f"byte_iso={iso_label}) verdict={report.verdict}"
+        )
+        print(
+            f"  loss: mean_delta={loss.mean_delta:+.4g} "
+            f"CI{ci_pct}=[{loss.ci_low:+.4g}, {loss.ci_high:+.4g}] "
+            f"p={loss.p_value:.4g} wins_a={loss.wins_a} wins_b={loss.wins_b} "
+            f"ties={loss.ties} verdict={loss.verdict}"
+        )
+        if report.retrieval_comparison is not None:
+            ret = report.retrieval_comparison
+            wa = ret.wilson_a
+            wb = ret.wilson_b
+            mc = ret.mcnemar
+            or_txt = "inf/undef" if mc.odds_ratio is None else f"{mc.odds_ratio:.4g}"
+            print(
+                f"  retrieval (n={ret.n_items}): "
+                f"{report.arm_a_name}={wa.successes}/{wa.trials} "
+                f"({wa.proportion:.3f}, CI{ci_pct}=[{wa.ci_low:.3f}, {wa.ci_high:.3f}]) "
+                f"{report.arm_b_name}={wb.successes}/{wb.trials} "
+                f"({wb.proportion:.3f}, CI{ci_pct}=[{wb.ci_low:.3f}, {wb.ci_high:.3f}]) "
+                f"discordant=(b={mc.b}, c={mc.c}) OR={or_txt} "
+                f"p={mc.p_value:.4g} direction={mc.direction}"
+            )
+    return 0 if report.byte_iso_verified else 2
 
 
 def _parse_metric_directions(raw_items: Sequence[str] | None) -> dict[str, bool]:
@@ -633,6 +690,55 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_stats.add_argument("--json", action="store_true", help="Emit strict JSON output.")
     p_stats.set_defaults(func=_cmd_stats_compare)
+
+    p_llm = sub.add_parser(
+        "llm-eval",
+        help=(
+            "Evaluate two LLM arms at a matched byte-per-entry budget "
+            "(exits 0 on byte-iso eval, 2 on invalid/non-byte-iso input)."
+        ),
+    )
+    p_llm.add_argument(
+        "input_json",
+        help="Strict JSON spec containing arm_a and arm_b losses and optional retrieval_passes.",
+    )
+    llm_dir = p_llm.add_mutually_exclusive_group()
+    llm_dir.add_argument(
+        "--lower-is-better",
+        action="store_true",
+        help="Treat smaller loss values as better (overrides spec; default true).",
+    )
+    llm_dir.add_argument(
+        "--higher-is-better",
+        action="store_true",
+        help="Treat larger metric values as better (overrides spec).",
+    )
+    p_llm.add_argument(
+        "--byte-tolerance",
+        type=float,
+        default=None,
+        help="Maximum allowed abs(bytes_per_entry_a - bytes_per_entry_b) (overrides spec).",
+    )
+    p_llm.add_argument(
+        "--confidence",
+        type=float,
+        default=None,
+        help="Confidence level in (0, 1) for CIs and alpha=1-confidence (overrides spec).",
+    )
+    p_llm.add_argument(
+        "--n-resamples",
+        type=int,
+        default=None,
+        help="Bootstrap resample count >= 100 (overrides spec).",
+    )
+    p_llm.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Deterministic RNG seed (overrides spec).",
+    )
+    p_llm.add_argument("--json", action="store_true", help="Emit strict JSON output.")
+    p_llm.set_defaults(func=_cmd_llm_eval)
 
     p_replay = sub.add_parser(
         "replay",
