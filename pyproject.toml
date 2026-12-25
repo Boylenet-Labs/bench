@@ -41,6 +41,9 @@ dev = [
 [project.scripts]
 boylenet-bench = "boylenet_bench.cli:main"
 
+[project.entry-points."boylenet.ecosystem.v1"]
+boylenet-bench = "boylenet_bench.ecosystem:get_capability"
+
 [tool.setuptools]
 package-dir = { "" = "src" }
 
