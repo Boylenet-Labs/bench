@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from boylenet_bench import __version__
+from boylenet_bench.abba_audit import audit_abba_file
 from boylenet_bench.adapters import ADAPTER_NAMES, adapt_file
 from boylenet_bench.drift import DriftConfigError, check_drift, run_drift_self_test
 from boylenet_bench.exporters import export_bmf_file
@@ -376,6 +377,61 @@ def _cmd_llm_eval(args: argparse.Namespace) -> int:
     return 0 if report.byte_iso_verified else 2
 
 
+def _cmd_abba_audit(args: argparse.Namespace) -> int:
+    try:
+        audit = audit_abba_file(
+            args.input_json,
+            max_pair_temp_delta_c=args.max_pair_temp_delta_c,
+            max_temp_c=args.max_temp_c,
+            max_clock_asymmetry_pct=args.max_clock_asymmetry_pct,
+            max_order_drift_pct=args.max_order_drift_pct,
+            require_burn_in_temp_c=args.require_burn_in_temp_c,
+            min_paired_conditions=args.min_paired_conditions,
+        )
+    except (StrictJsonError, ValueError, TypeError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+
+    if args.json:
+        print(dumps_json_strict(audit.to_dict()))
+    else:
+        arms_txt = (
+            f"{audit.arm_a_name} vs {audit.arm_b_name}"
+            if audit.arm_a_name is not None and audit.arm_b_name is not None
+            else "no paired conditions"
+        )
+        flags_txt = ",".join(audit.flags) if audit.flags else "none"
+        print(
+            f"ABBA thermal/clock audit: {arms_txt} "
+            f"verdict={audit.verdict} admissible={audit.admissible} "
+            f"(valid={audit.valid_conditions}/{audit.total_conditions}, "
+            f"confounded={audit.confounded_conditions}, flags={flags_txt})"
+        )
+        if audit.total_conditions > 0:
+            drift_txt = (
+                "-" if audit.max_order_drift_pct is None else f"{audit.max_order_drift_pct:.2f}%"
+            )
+            print(
+                f"  peaks: max_temp={audit.max_observed_temp_c:.2f}C "
+                f"max_pair_delta={audit.max_pair_temp_delta_c:.2f}C "
+                f"max_clock_asym={audit.max_clock_asymmetry_pct:.2f}% "
+                f"max_order_drift={drift_txt} "
+                f"clock_adv=(A:{audit.clock_advantage_arm_a_count}, "
+                f"B:{audit.clock_advantage_arm_b_count})"
+            )
+            for cond in audit.condition_audits:
+                c_drift = "-" if cond.order_drift_pct is None else f"{cond.order_drift_pct:.2f}%"
+                c_flags = ",".join(cond.flags) if cond.flags else "none"
+                print(
+                    f"  [{cond.condition_status:10s}] {cond.condition_id} ({cond.phase_mode}): "
+                    f"speedup={cond.speedup_ratio:.3f}x "
+                    f"temp_delta={cond.temp_delta_c:.2f}C max_temp={cond.max_temp_c:.2f}C "
+                    f"clk_asym={cond.clock_asymmetry_pct:.2f}% drift={c_drift} "
+                    f"throttled={cond.throttled_events_total} flags={c_flags}"
+                )
+    return EXIT_OK if audit.admissible else EXIT_THERMAL_REJECT
+
+
 def _parse_metric_directions(raw_items: Sequence[str] | None) -> dict[str, bool]:
     out: dict[str, bool] = {}
     if not raw_items:
@@ -739,6 +795,57 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_llm.add_argument("--json", action="store_true", help="Emit strict JSON output.")
     p_llm.set_defaults(func=_cmd_llm_eval)
+
+    p_abba = sub.add_parser(
+        "abba-audit",
+        help=(
+            "Audit paired AB or 4-phase ABBA benchmark telemetry for thermal imbalance, "
+            f"clock throttling, and order drift (exit {EXIT_OK} admissible, "
+            f"{EXIT_THERMAL_REJECT} hold/insufficient, {EXIT_ERROR} invalid input)."
+        ),
+    )
+    p_abba.add_argument(
+        "input_json",
+        help="Strict JSON spec containing 'samples' array and optional 'policy' object.",
+    )
+    p_abba.add_argument(
+        "--max-pair-temp-delta-c",
+        type=float,
+        default=None,
+        help="Maximum allowed paired mean temperature delta in C (overrides spec; default 2.0).",
+    )
+    p_abba.add_argument(
+        "--max-temp-c",
+        type=float,
+        default=None,
+        help="Thermal ceiling in C; max temp >= ceiling fails (overrides spec; default 82.0).",
+    )
+    p_abba.add_argument(
+        "--max-clock-asymmetry-pct",
+        type=float,
+        default=None,
+        help="Maximum allowed SM clock asymmetry percent (overrides spec; default 5.0).",
+    )
+    p_abba.add_argument(
+        "--max-order-drift-pct",
+        type=float,
+        default=None,
+        help="Maximum allowed 4-phase ABBA order drift percent (overrides spec; default 5.0).",
+    )
+    p_abba.add_argument(
+        "--require-burn-in-temp-c",
+        type=float,
+        default=None,
+        help="Optional minimum start temperature in C proving thermal burn-in (overrides spec).",
+    )
+    p_abba.add_argument(
+        "--min-paired-conditions",
+        type=int,
+        default=None,
+        help="Minimum required paired conditions >= 1 (overrides spec; default 1).",
+    )
+    p_abba.add_argument("--json", action="store_true", help="Emit strict JSON output.")
+    p_abba.set_defaults(func=_cmd_abba_audit)
 
     p_replay = sub.add_parser(
         "replay",
