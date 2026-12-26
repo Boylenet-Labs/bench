@@ -1,0 +1,218 @@
+{
+  "clean_sweep": {
+    "policy": {
+      "max_clock_asymmetry_pct": 5.0,
+      "max_order_drift_pct": 5.0,
+      "max_pair_temp_delta_c": 2.0,
+      "max_temp_c": 82.0,
+      "min_paired_conditions": 2,
+      "require_burn_in_temp_c": 65.0
+    },
+    "samples": [
+      {
+        "arm_name": "candidate_kernel",
+        "condition_id": "decode_bs1_ctx1024",
+        "latency_ms": 24.4,
+        "order_tag": "A1",
+        "power_w_mean": 68.5,
+        "sm_clock_mhz_mean": 1470.0,
+        "temp_c_end": 71.8,
+        "temp_c_max": 72.1,
+        "temp_c_start": 70.9,
+        "throttled_events": 0
+      },
+      {
+        "arm_name": "baseline_kernel",
+        "condition_id": "decode_bs1_ctx1024",
+        "latency_ms": 27.9,
+        "order_tag": "B1",
+        "power_w_mean": 68.3,
+        "sm_clock_mhz_mean": 1455.0,
+        "temp_c_end": 72.0,
+        "temp_c_max": 72.4,
+        "temp_c_start": 71.2,
+        "throttled_events": 0
+      },
+      {
+        "arm_name": "baseline_kernel",
+        "condition_id": "decode_bs1_ctx1024",
+        "latency_ms": 28.1,
+        "order_tag": "B2",
+        "power_w_mean": 68.4,
+        "sm_clock_mhz_mean": 1470.0,
+        "temp_c_end": 72.2,
+        "temp_c_max": 72.5,
+        "temp_c_start": 71.4,
+        "throttled_events": 0
+      },
+      {
+        "arm_name": "candidate_kernel",
+        "condition_id": "decode_bs1_ctx1024",
+        "latency_ms": 24.6,
+        "order_tag": "A2",
+        "power_w_mean": 68.6,
+        "sm_clock_mhz_mean": 1455.0,
+        "temp_c_end": 72.1,
+        "temp_c_max": 72.3,
+        "temp_c_start": 71.3,
+        "throttled_events": 0
+      },
+      {
+        "arm_name": "candidate_kernel",
+        "condition_id": "decode_bs4_ctx2048",
+        "latency_ms": 88.2,
+        "order_tag": "A1",
+        "power_w_mean": 69.5,
+        "sm_clock_mhz_mean": 1440.0,
+        "temp_c_end": 74.1,
+        "temp_c_max": 74.5,
+        "temp_c_start": 73.0,
+        "throttled_events": 0
+      },
+      {
+        "arm_name": "baseline_kernel",
+        "condition_id": "decode_bs4_ctx2048",
+        "latency_ms": 101.4,
+        "order_tag": "B1",
+        "power_w_mean": 69.4,
+        "sm_clock_mhz_mean": 1455.0,
+        "temp_c_end": 74.4,
+        "temp_c_max": 74.8,
+        "temp_c_start": 73.4,
+        "throttled_events": 0
+      },
+      {
+        "arm_name": "baseline_kernel",
+        "condition_id": "decode_bs4_ctx2048",
+        "latency_ms": 102.0,
+        "order_tag": "B2",
+        "power_w_mean": 69.6,
+        "sm_clock_mhz_mean": 1440.0,
+        "temp_c_end": 74.6,
+        "temp_c_max": 75.0,
+        "temp_c_start": 73.6,
+        "throttled_events": 0
+      },
+      {
+        "arm_name": "candidate_kernel",
+        "condition_id": "decode_bs4_ctx2048",
+        "latency_ms": 88.9,
+        "order_tag": "A2",
+        "power_w_mean": 69.5,
+        "sm_clock_mhz_mean": 1440.0,
+        "temp_c_end": 74.4,
+        "temp_c_max": 74.7,
+        "temp_c_start": 73.5,
+        "throttled_events": 0
+      }
+    ]
+  },
+  "confounded_sweep": {
+    "policy": {
+      "max_clock_asymmetry_pct": 5.0,
+      "max_order_drift_pct": 5.0,
+      "max_pair_temp_delta_c": 2.0,
+      "max_temp_c": 82.0,
+      "min_paired_conditions": 2,
+      "require_burn_in_temp_c": 65.0
+    },
+    "samples": [
+      {
+        "arm_name": "candidate_kernel",
+        "condition_id": "decode_bs1_ctx1024",
+        "latency_ms": 23.1,
+        "order_tag": "A1",
+        "power_w_mean": 68.8,
+        "sm_clock_mhz_mean": 1485.0,
+        "temp_c_end": 62.5,
+        "temp_c_max": 63.0,
+        "temp_c_start": 56.0,
+        "throttled_events": 0
+      },
+      {
+        "arm_name": "baseline_kernel",
+        "condition_id": "decode_bs1_ctx1024",
+        "latency_ms": 26.8,
+        "order_tag": "B1",
+        "power_w_mean": 69.0,
+        "sm_clock_mhz_mean": 1470.0,
+        "temp_c_end": 67.5,
+        "temp_c_max": 68.0,
+        "temp_c_start": 63.0,
+        "throttled_events": 0
+      },
+      {
+        "arm_name": "baseline_kernel",
+        "condition_id": "decode_bs1_ctx1024",
+        "latency_ms": 27.6,
+        "order_tag": "B2",
+        "power_w_mean": 69.1,
+        "sm_clock_mhz_mean": 1455.0,
+        "temp_c_end": 71.0,
+        "temp_c_max": 71.5,
+        "temp_c_start": 67.8,
+        "throttled_events": 0
+      },
+      {
+        "arm_name": "candidate_kernel",
+        "condition_id": "decode_bs1_ctx1024",
+        "latency_ms": 26.2,
+        "order_tag": "A2",
+        "power_w_mean": 69.2,
+        "sm_clock_mhz_mean": 1440.0,
+        "temp_c_end": 74.2,
+        "temp_c_max": 74.8,
+        "temp_c_start": 71.2,
+        "throttled_events": 0
+      },
+      {
+        "arm_name": "candidate_kernel",
+        "condition_id": "decode_bs4_ctx2048",
+        "latency_ms": 87.5,
+        "order_tag": "A1",
+        "power_w_mean": 69.8,
+        "sm_clock_mhz_mean": 1470.0,
+        "temp_c_end": 75.0,
+        "temp_c_max": 75.5,
+        "temp_c_start": 73.5,
+        "throttled_events": 0
+      },
+      {
+        "arm_name": "baseline_kernel",
+        "condition_id": "decode_bs4_ctx2048",
+        "latency_ms": 114.2,
+        "order_tag": "B1",
+        "power_w_mean": 70.0,
+        "sm_clock_mhz_mean": 1290.0,
+        "temp_c_end": 82.6,
+        "temp_c_max": 83.4,
+        "temp_c_start": 79.8,
+        "throttled_events": 2
+      },
+      {
+        "arm_name": "baseline_kernel",
+        "condition_id": "decode_bs4_ctx2048",
+        "latency_ms": 116.8,
+        "order_tag": "B2",
+        "power_w_mean": 70.0,
+        "sm_clock_mhz_mean": 1275.0,
+        "temp_c_end": 83.1,
+        "temp_c_max": 83.8,
+        "temp_c_start": 81.2,
+        "throttled_events": 3
+      },
+      {
+        "arm_name": "candidate_kernel",
+        "condition_id": "decode_bs4_ctx2048",
+        "latency_ms": 88.4,
+        "order_tag": "A2",
+        "power_w_mean": 69.7,
+        "sm_clock_mhz_mean": 1455.0,
+        "temp_c_end": 76.2,
+        "temp_c_max": 76.8,
+        "temp_c_start": 74.8,
+        "throttled_events": 0
+      }
+    ]
+  }
+}
